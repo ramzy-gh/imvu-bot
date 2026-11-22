@@ -165,6 +165,55 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.bridge.outbox), 1)
         self.first.api.assert_awaited_once()
 
+    async def test_arrival_during_lookup_is_resolved_before_its_delivery(self):
+        entered, release, sent_twice = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def profile(method, path):
+            uid = path.rsplit("-", 1)[1]
+            if uid == "1":
+                entered.set()
+                await release.wait()
+            return {"denormalized": {"https://api.imvu.com" + path: {
+                "data": {"username": "User" + uid, "display_name": "Nick" + uid}}}}
+        self.first.api = AsyncMock(side_effect=profile)
+        sent = []
+        async def send(text, **kwargs):
+            sent.append(text)
+            if len(sent) == 2:
+                sent_twice.set()
+            return {"id": str(444444444 + len(sent))}
+        self.bridge.send.side_effect = send
+        self.bridge.record("123-1", "1", "first message")
+        task = asyncio.create_task(self.bridge.deliver())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            self.bridge.record("123-1", "2", "second message")
+            release.set()
+            await asyncio.wait_for(sent_twice.wait(), 3)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertIn("Nick1 (@User1): first message", sent[0])
+        self.assertNotIn("second message", sent[0])
+        self.assertIn("Nick2 (@User2): second message", sent[1])
+        self.assertNotIn("IMVU 2", sent[1])
+        self.assertFalse(self.bridge.outbox)
+
+    async def test_arrival_during_persistence_waits_for_profile_resolution(self):
+        self.first.api = AsyncMock(return_value={"denormalized": {
+            "https://api.imvu.com/user/user-1": {"data": {"username": "User1"}}}})
+        self.bridge.record("123-1", "1", "first")
+        original = self.bridge.persist
+        async def persist():
+            self.bridge.record("123-1", "2", "late")
+            await original()
+        self.bridge.persist = persist
+        self.bridge.send.side_effect = DiscordError()
+        with self.assertRaises(DiscordError):
+            await self.bridge.deliver()
+        self.assertIn("@User1: first", self.bridge.send.await_args.args[0])
+        self.assertNotIn("late", self.bridge.send.await_args.args[0])
+        self.assertEqual(len(self.bridge.outbox), 2)
+
     async def test_room_name_changes_rename_existing_channel_with_name_first(self):
         community = self.community()
         community.categories["IMVU ROOM LOGS"] = "777777777"

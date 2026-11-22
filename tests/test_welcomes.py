@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from bot import API, Bot, Radio
+from room_language import welcome_message
 
 
 class WelcomeTests(unittest.IsolatedAsyncioTestCase):
@@ -34,8 +35,38 @@ class WelcomeTests(unittest.IsolatedAsyncioTestCase):
         await bot.participants(greet=True)
         await bot.participants(greet=True)
         bot.say.assert_awaited_once()
-        self.assertIn("@AccountName", bot.say.await_args.args[0])
-        self.assertNotIn("Nickname", bot.say.await_args.args[0])
+        self.assertIn("Nickname", bot.say.await_args.args[0])
+        self.assertNotIn("@AccountName", bot.say.await_args.args[0])
+
+    async def test_custom_welcome_uses_nickname_and_username_separately(self):
+        bot = self.bot()
+        bot.room_name = "Our Room"
+        bot.room_preferences = lambda: {"welcomes": True, "welcome": "Hi {name} ({username}) in {room}!"}
+        await bot.participants()
+        bot.occupants.add("1")
+        await bot.participants(greet=True)
+        bot.say.assert_awaited_once_with("Hi Nickname (@AccountName) in Our Room!")
+
+    def test_missing_nickname_falls_back_to_username(self):
+        for nickname in (None, "", " \n\u200b", 123):
+            self.assertEqual(welcome_message("en", "Hi {name} / {username}", "AccountName", "Room", nickname),
+                             "Hi @AccountName / @AccountName")
+
+    def test_unicode_nickname_is_preserved_and_substituted_once(self):
+        self.assertEqual(welcome_message("en", "Hi {name} ({username}) in {room}", "AccountName", "Room",
+                                        "★ نجم\n{username}\u0000"),
+                         "Hi ★ نجم {username} (@AccountName) in Room")
+
+    def test_nickname_cannot_turn_a_welcome_into_a_command(self):
+        for nickname in ("*msg injected", "/command", "!boot Someone"):
+            self.assertTrue(welcome_message("en", "{name}, welcome", "AccountName", "Room", nickname)
+                            .startswith("Welcome! "))
+
+    def test_default_welcome_uses_nickname_in_each_language(self):
+        for language in ("en", "ar-eg", "ru"):
+            greeting = welcome_message(language, "", "AccountName", "Room", "★ Nick")
+            self.assertIn("★ Nick", greeting)
+            self.assertNotIn("@AccountName", greeting)
 
     async def test_same_visitor_gets_separate_welcome_in_each_room(self):
         first, second = self.bot(), self.bot("123-2")
