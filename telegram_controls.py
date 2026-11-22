@@ -113,7 +113,7 @@ class TelegramControls:
                 await self.manager.settings.update(room, {"welcome": "", "welcomes": True})
                 await self.panel(room)
             elif action == "welcome":
-                await self.prompt(room, "welcome", "Send a welcome (max 300 characters). Use {name} for the visitor and {room} for the room name.")
+                await self.prompt(room, "welcome", "Send a welcome (max 300 characters). Use {name} for the nickname, {username} for the account username and {room} for the room name.")
             elif action == "languages":
                 await self.send(self.bridge.room_header(room) + "\nChoose this room's output language.", [
                     [self.button("Automatic", room, "language", "auto"), self.button("English", room, "language", "en")],

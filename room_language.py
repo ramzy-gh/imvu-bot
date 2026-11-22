@@ -38,15 +38,21 @@ def language_name(code):
     return 'Egyptian Arabic (عامية مصرية), never Modern Standard Arabic' if code == 'ar-eg' else 'the language identified by ISO/BCP-47 code ' + code
 
 
-def welcome_message(language, custom, name, room_name):
+def welcome_message(language, custom, username, room_name, display_name=None):
+    name = ""
+    if isinstance(display_name, str):
+        name = " ".join("".join(c for c in display_name
+            if not unicodedata.category(c).startswith("C") or c.isspace()).split())[:60].strip()
+    name = name or "@" + username
     if custom:
-        greeting = custom.replace("{name}", "@" + name).replace("{room}", " ".join(room_name.split()))
-        return "Welcome! " + greeting if greeting.lstrip().startswith("*") else greeting
+        values = {"name": name, "username": "@" + username, "room": " ".join(room_name.split())}
+        greeting = re.sub(r"\{(name|username|room)\}", lambda match: values[match[1]], custom)
+        return "Welcome! " + greeting if greeting.lstrip().startswith(("*", "/", "!")) else greeting
     if language.startswith("ar"):
-        return f"نورت روم {room_name} يا @{name}! للمزيكا !play وللعب !game."
+        return f"نورت روم {room_name} يا {name}! للمزيكا !play وللعب !game."
     if language.startswith("ru"):
-        return f"Добро пожаловать, @{name}, в комнату {room_name}! Музыка: !play | Игры: !game"
-    return f"Welcome, @{name}, to {room_name}! Music: !play <song or artist> | Games: !game"
+        return f"Добро пожаловать, {name}, в комнату {room_name}! Музыка: !play | Игры: !game"
+    return f"Welcome, {name}, to {room_name}! Music: !play <song or artist> | Games: !game"
 
 
 def script_ok(text, code):

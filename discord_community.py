@@ -227,6 +227,7 @@ class DiscordCommunity:
                   "**ramzydc:** type text or any IMVU bot command directly in its room channel. Examples: `!boot Username`, `!addadmin Username`, `!addmod Username`, `!play song`, `!help`. Admins apply to this room; Mods apply globally. Other viewers cannot send to IMVU.\n"
                   "Every room log also has **Reply to IMVU** and **Room Controls** buttons. "
                 "Song searches have selection buttons.\n"
+                "Welcomes: `{name}` = nickname, `{username}` = @account username, `{room}` = room name.\n"
                 "VCOIN tickets are private. Verify the receipt in IMVU Wallet before submitting its reference.")
 
     async def callback(self, interaction, kind, data=None):
@@ -271,7 +272,7 @@ class DiscordCommunity:
                     "Verify VCOIN received", "Wallet ref (only after checking receipt)", maximum=80)
             else:
                 labels = {"reply": "Message for this IMVU room", "play": "Song / artist / HTTPS link",
-                          "language": "Language code: en, ar-eg, ru, auto", "welcome": "Welcome text; {name} and {room} work"}
+                          "language": "Language code: en, ar-eg, ru, auto", "welcome": "Welcome: {name}, {username}, {room}"}
                 await self.modal(interaction, action + "|" + room, "RamzyBots Room Control", labels[action],
                                  maximum=300 if action == "welcome" else 430)
             return

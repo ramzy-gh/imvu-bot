@@ -1274,7 +1274,7 @@ class Portal:
             </div></section>
             <section class="grid feature-grid">
             <article class="card"><span class="feature-index" aria-hidden="true">01 / AUDIO</span><h2>Room radio</h2><p>Get your room’s MP3 link with <code>!radio</code>. Guests use <code>!play</code> to request tracks and <code>!queue</code> to see what’s next.</p></article>
-            <article class="card"><span class="feature-index" aria-hidden="true">02 / CHAT</span><h2>Welcomes and games</h2><p>Write a greeting using <code>{name}</code> for the visitor and <code>{room}</code> for the room. Guests can start trivia with <code>!game</code> or a number round with <code>!guess</code>.</p></article>
+            <article class="card"><span class="feature-index" aria-hidden="true">02 / CHAT</span><h2>Welcomes and games</h2><p>Write a greeting using <code>{name}</code> for the nickname, <code>{username}</code> for the account username and <code>{room}</code> for the room. Guests can start trivia with <code>!game</code> or a number round with <code>!guess</code>.</p></article>
             <article class="card"><span class="feature-index" aria-hidden="true">03 / ACCESS</span><h2>Room controls</h2><p>See connection status, choose the reply language, and switch welcomes or quiet mode on or off. The service owner assigns website admins separately for each room.</p></article>
             </section>
             <section class="card onboarding"><h2>How to get a room connected</h2><ol>
@@ -1307,7 +1307,7 @@ class Portal:
             <p>Send <code>!invite room ID</code> in a new one-to-one IMVU message to the bot for an invitation to a room it has joined. IMVU applies the room’s admission and capacity rules.</p></article>
             <article class="card"><h2>Manage your room</h2>
             <p>Choose the bot’s language from the room’s Language menu in the control panel.</p>
-            <p>Use <code>{name}</code> and <code>{room}</code> in a welcome of up to 300 characters. Turn on Quiet mode to limit conversational follow-ups while keeping direct requests and commands.</p>
+            <p>Use <code>{name}</code> for the nickname, <code>{username}</code> for the account username and <code>{room}</code> for the room in a welcome of up to 300 characters. Turn on Quiet mode to limit conversational follow-ups while keeping direct requests and commands.</p>
             <p>Website room admins can change settings only in assigned rooms. Room access follows the trial or subscription.</p>
             </article></section>""", request=request)
 
@@ -1413,7 +1413,7 @@ class Portal:
                 content += '<p>Welcomes are off for this room.</p>'
             content += self.form(request, "/settings", hidden +
                 f'<label>Welcome message<input name="welcome" value="{welcome}" maxlength="300"></label>'
-                '<small>Leave blank to use the default. Use {name} for the visitor and {room} for the room.</small>'
+                '<small>Leave blank to use the default. Use {name} for the nickname, {username} for the account username and {room} for the room.</small>'
                 f'<label class="check"><input type="checkbox" name="welcomes"{welcomes}> Welcome guests</label>'
                 f'<label class="check"><input type="checkbox" name="quiet"{quiet}> Quiet mode</label>'
                 '<details><summary>What Quiet mode does</summary>'

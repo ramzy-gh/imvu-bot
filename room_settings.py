@@ -27,7 +27,7 @@ class RoomSettings:
             return
         if key == "welcome" and isinstance(value, str) and len(value) <= 300 and not value.lstrip().startswith(("*", "/", "!")) and not any(ord(c) < 32 for c in value):
             return
-        raise ValueError("Use a plain welcome of up to 300 characters. {name} and {room} are supported.")
+        raise ValueError("Use a plain welcome of up to 300 characters. {name}, {username} and {room} are supported.")
 
     def get(self, room):
         return {"quiet": False, "welcomes": True, "welcome": "", **self.rooms.get(room, {})}

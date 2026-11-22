@@ -255,9 +255,9 @@ TEXT = {
     "Default welcome preview": ("معاينة الترحيب الافتراضي", "Предпросмотр стандартного приветствия"),
     "Custom welcome preview": ("معاينة الترحيب المخصّص", "Предпросмотр своего приветствия"),
     "Welcomes are off for this room.": ("الترحيب متوقف في هذه الغرفة.", "Приветствия для этой комнаты выключены."),
-    "Leave blank to use the default. Use {name} for the visitor and {room} for the room.": (
-        "اترك الحقل فارغًا لاستخدام الرسالة الافتراضية. استخدم {name} للزائر و{room} للغرفة.",
-        "Оставьте поле пустым для стандартного текста. Используйте {name} для гостя и {room} для комнаты."),
+    "Leave blank to use the default. Use {name} for the nickname, {username} for the account username and {room} for the room.": (
+        "اترك الحقل فارغًا لاستخدام الرسالة الافتراضية. استخدم {name} للاسم الظاهر و{username} لاسم الحساب و{room} للغرفة.",
+        "Оставьте поле пустым для стандартного текста. Используйте {name} для никнейма, {username} для имени аккаунта и {room} для комнаты."),
     "Welcome guests": ("الترحيب بالزوار", "Приветствовать гостей"),
     "Quiet mode": ("الوضع الهادئ", "Тихий режим"),
     "Save settings": ("حفظ الإعدادات", "Сохранить настройки"),

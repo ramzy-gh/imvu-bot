@@ -297,7 +297,7 @@ class DiscordBridge:
     async def resolve_profiles(self):
         """Bounded, cached public profile lookup; never delay the IMVU receiver."""
         if not self.outbox:
-            return
+            return set()
         events = [e for e in self.outbox if e["room"] == self.outbox[0]["room"]][:30]
         now = time.monotonic()
         missing = {}
@@ -335,11 +335,16 @@ class DiscordBridge:
                 if event["uid"] == uid:
                     event.update(result)
         await asyncio.gather(*(lookup(uid, room) for uid, room in missing.items()))
+        return {event["id"] for event in events}
 
-    def batch(self):
-        room = self.outbox[0]["room"]
+    def batch(self, resolved_ids=None):
+        # Arrivals during profile lookup or persistence belong to the next batch.
+        events = [e for e in self.outbox if resolved_ids is None or e["id"] in resolved_ids]
+        if not events:
+            return None, "", set()
+        room = events[0]["room"]
         lines, selected = [self.header(room)], []
-        for event in list(self.outbox):
+        for event in events:
             if event["room"] != room:
                 continue
             stamp = datetime.fromtimestamp(event["at"], timezone.utc).strftime("%H:%M:%S UTC")
@@ -364,11 +369,13 @@ class DiscordBridge:
                 await self.wake.wait()
             if not self.outbox:
                 continue
-            await self.resolve_profiles()
+            resolved_ids = await self.resolve_profiles()
             if not self.outbox:
                 continue
             await self.persist()
-            room, text, ids = self.batch()
+            room, text, ids = self.batch(resolved_ids)
+            if room is None:
+                continue
             if not ids:
                 raise ValueError("Discord batch did not fit")
             if self.community:

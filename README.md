@@ -11,6 +11,10 @@ Use /rooms, /control room, /say room message, /status and /help. Room logs have 
 
 Room channels use name-first labels, followed by the full IMVU room ID, and update when the room name becomes available. Public IMVU messages show the cached public display name and exact account username. Profile lookup failure retains the message with a numeric ID fallback.
 
+Discord delivery batches include only messages whose profile lookup has completed. Messages arriving during lookup or queue persistence wait for their own lookup before delivery, keeping nicknames and usernames correct during fast conversations.
+
+Welcome messages support `{name}` for the visitor's IMVU Mobile/Next display nickname, `{username}` for the exact account username (with `@`), and `{room}` for the room name. Default welcomes also use the nickname. If the nickname is blank or unavailable, `{name}` falls back to `@username`. Existing custom welcomes using `{name}` automatically show nicknames; use `{username}` to keep account usernames. Example: `Welcome {name} ({username}) to {room}!`
+
 Enable Message Content Intent in the Discord Developer Portal for direct typing. The gateway detects the granted intent and reconnects within about a minute. Only the pinned DISCORD_OWNER_ID (ramzydc) can send from a room channel to its mapped IMVU room. Copied usernames, administrator roles, bots, webhooks, other guilds and unrelated channels cannot authorize a send. Existing viewers retain view access but lose Send Messages permission. Buttons still work while Message Content Intent is disabled.
 
 The private trial-requests channel receives website customer trial requests, without customer email addresses. Existing requests are picked up on first deployment; each room is notified once across restarts. The website's automatic trial activation remains unchanged.

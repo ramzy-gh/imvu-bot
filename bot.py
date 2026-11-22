@@ -1013,7 +1013,8 @@ class Bot:
                         self.pending_welcomes.clear()
                         return
                     from room_language import welcome_message
-                    greeting = welcome_message(self.room_language(), prefs["welcome"], name, room_name)
+                    greeting = welcome_message(self.room_language(), prefs["welcome"], name, room_name,
+                                               display_name=info.get("display_name"))
                     sent = await self.say(greeting)
                     if not sent:
                         continue
