@@ -413,7 +413,7 @@ class DiscordBridge:
         if cmd in {"!rooms", "/rooms"}:
             rows = [self.header(room) + (" - connected" if bot.connected and bot.chat_ready else " - reconnecting")
                     for room, (bot, _) in list(self.manager.rooms.items())]
-            # Up to 10 rooms, potentially long user-supplied room names.
+            # Up to 30 rooms, potentially long user-supplied room names.
             for row in rows or ["No rooms are connected."]:
                 await self.send(row)
             return
@@ -617,4 +617,5 @@ class DiscordBridge:
 
     def snapshot(self):
         return {"state": self.state, "pending_messages": len(self.outbox), "dropped_messages": self.dropped}
+
 

@@ -17,6 +17,7 @@ from permissions import Permissions, actor_present
 from state_store import StateStore
 
 LOG = logging.getLogger("ramsei.rooms")
+MAX_ROOMS = 30
 
 
 def room_id(value):
@@ -108,8 +109,8 @@ class RoomManager:
             if not isinstance(values, list) or any(not isinstance(r, str) for r in values):
                 raise ValueError("Invalid room list")
             self.desired_rooms = {room_id(r) for r in values} | {self.default_room}
-            if len(self.desired_rooms) > 10:
-                raise ValueError("Maximum 10 rooms")
+            if len(self.desired_rooms) > MAX_ROOMS:
+                raise ValueError(f"Maximum {MAX_ROOMS} rooms")
         except (OSError, ValueError, TypeError, KeyError):
             raise RuntimeError("Cannot load saved rooms; repair rooms storage before starting.") from None
 
@@ -168,8 +169,8 @@ class RoomManager:
             if room in self.rooms and not self.rooms[room][1].done():
                 return "Already joining/joined " + room
             desired = self.desired_rooms | {room}
-            if len(desired) > 10:
-                raise ValueError("Maximum 10 rooms including the main room. Leave an extra room first.")
+            if len(desired) > MAX_ROOMS:
+                raise ValueError(f"Maximum {MAX_ROOMS} rooms including the main room. Leave an extra room first.")
             await self.save_rooms(desired)
             self.desired_rooms = desired
             bot = Bot(Radio(), room, self.permissions, self.authentication, room_manager=self)
@@ -426,5 +427,6 @@ class RoomManager:
             if self.room_health_changed and getattr(bot, "connected", False) and getattr(bot, "chat_ready", False):
                 self.room_health_changed(room, "service_restart")
             await self.stop_room(room)
+
 
 

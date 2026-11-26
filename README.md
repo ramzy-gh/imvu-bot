@@ -1,5 +1,6 @@
+## Room capacity
 
-
+The bot supports a maximum of 30 rooms in total, including the protected main room. The same limit applies when joining rooms and restoring saved or configured rooms after a restart.
 
 ## RamzyBots Discord community
 
@@ -28,4 +29,5 @@ Private operations channels: room-alerts reports sustained disconnections, HTTP 
 VCOIN tickets provide Verify payment, Reject report, Request proof, Close/Reopen and Action history. Reject/proof require an owner reason and use the website's existing return-report action, without granting access or confirming payment. The reason is visible to the customer on the website. A new payment report invalidates old buttons and review notes. Closing preserves the website order and history, blocks confirmation until reopened, and does not delete a channel. Review actions remain owner-only.
 
 In IMVU rooms, !boot ExactUsername lets a present, verified local bot admin, global Mod, native room moderator or room owner remove an ordinary participant. Account usernames are resolved exactly; decorative nicknames are not matched. The bot must itself hold native IMVU room-owner/moderator permission. The bot owner, bot account, native room owner/moderators, global Mods and bot admins in any configured room are protected. Moderator lists are read before and after lookup; failed or incomplete role checks prevent a boot. Removal uses IMVU's normal boot announcements followed by DELETE of that room's participant record. Successful boots are audited. No live participant is removed during automated tests.
+
 
