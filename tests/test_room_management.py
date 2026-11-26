@@ -245,10 +245,34 @@ class RoomManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.manager.rooms), ["123-1"])
 
     async def test_room_limit_includes_main(self):
-        for i in range(9):
+        await self.manager.join(self.manager.default_room)
+        for i in range(29):
             await self.manager.join(f"123-{i}")
-        with self.assertRaisesRegex(ValueError, "Maximum 10"):
+        self.assertEqual(len(self.manager.rooms), 30)
+        self.assertEqual(len(self.manager.desired_rooms), 30)
+        saved = Path(os.environ["ROOMS_PATH"]).read_text()
+        with self.assertRaisesRegex(ValueError, "Maximum 30"):
             await self.manager.join("123-99")
+        self.assertEqual(Path(os.environ["ROOMS_PATH"]).read_text(), saved)
+        self.assertNotIn("123-99", self.manager.rooms)
+        self.assertEqual(RoomManager().desired_rooms, self.manager.desired_rooms)
+        await self.manager.join("123-0")
+        self.assertEqual(len(self.manager.rooms), 30)
+
+    async def test_saved_rooms_above_limit_fail_startup(self):
+        rooms = [self.manager.default_room, *(f"123-{i}" for i in range(30))]
+        await self.manager.save_rooms(rooms)
+        with self.assertRaisesRegex(RuntimeError, "Cannot load saved rooms"):
+            RoomManager()
+
+    async def test_configured_room_limit_includes_main(self):
+        rooms = [f"123-{i}" for i in range(29)]
+        with patch.dict(os.environ, {"IMVU_ROOM_IDS": ",".join(rooms)}):
+            restored = RoomManager()
+            self.assertEqual(restored.desired_rooms, set(rooms) | {self.manager.default_room})
+        with patch.dict(os.environ, {"IMVU_ROOM_IDS": ",".join([*rooms, "123-99"])}):
+            with self.assertRaisesRegex(RuntimeError, "Cannot load saved rooms"):
+                RoomManager()
 
     async def test_links_are_parsed_without_arbitrary_urls(self):
         self.assertEqual(room_id("https://www.imvu.com/next/chat/room-47377071-5395/"), "47377071-5395")
@@ -256,4 +280,5 @@ class RoomManagementTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 room_id(value)
         self.assertEqual(normalize_management_message("/join 123-1"), "!join 123-1")
+
 
