@@ -1396,7 +1396,10 @@ class Bot:
                         if reply:
                             await self.say(reply)
                 elif cmd in {"!skip", "!stop"}:
-                    if not (verified and is_owner(uid)):
+                    if not verified or not self.permissions.is_mod(uid):
+                        await self.say("Only verified Mods and bot owners can use !skip or !stop.")
+                        continue
+                    if not is_owner(uid):
                         protected = is_owner((self.radio.current or {}).get("requester_id"))
                         if cmd == "!stop":
                             protected = protected or any(
@@ -1418,9 +1421,10 @@ class Bot:
                     titles = [t["title"] for t in list(self.radio.queue._queue)[:5]]
                     await self.say("Next: " + " | ".join(titles) if titles else "The queue is empty.")
                 else:
-                    await self.say("🎶 !play <song / اسم الأغنية> | !radio !queue !np !skip !stop | !move: come near you | 🎲 !game !guess !joke !dare !fortune !scores | Chat: Ramsei / رامسي 😎")
+                    await self.say("🎶 !play <song / اسم الأغنية> | !radio !queue !np | !move: come near you | 🎲 !game !guess !joke !dare !fortune !scores | Chat: Ramsei / رامسي 😎")
                     await self.say("Music search: !play <song or artist>, then reply 1-10 to choose. A YouTube link queues directly. Room admins: !boot Username (staff are protected).")
                     if self.permissions.authorization_error(uid, verified, "!rooms", self.room) is None:
+                        await self.say("Music controls for Mods and owners: !skip | !stop. Owner requests are protected.")
                         await self.say("Room controls: !join <room ID/link> | !leave <room ID/here> | !rooms | !mainroom. Main room stays connected.")
                     if self.permissions.authorization_error(uid, verified, "!addadmin", self.room) is None:
                         await self.say("Admin management: !addadmin Username [ROOM_ID] | !removeadmin Username [ROOM_ID] | !admins [ROOM_ID]. Omit ROOM_ID for this room. !mods lists global Mods.")
