@@ -44,7 +44,7 @@ class OwnerAccountTests(unittest.IsolatedAsyncioTestCase):
         perms.manage(OWNER_ID, True, "!ownerblock", RAMSEI_ID)
         self.assertNotIn(RAMSEI_ID, perms.owner_blocked)
 
-    async def test_only_verified_mods_and_owners_can_skip_or_stop(self):
+    async def test_requester_can_skip_own_song_and_stop_stays_staff_only(self):
         perms = Permissions(default_room="1-1")
         perms.manage(OWNER_ID, True, "!addmod", "11", "Moderator")
         perms.manage(OWNER_ID, True, "!addadmin", "22", "RoomAdmin")
@@ -59,13 +59,17 @@ class OwnerAccountTests(unittest.IsolatedAsyncioTestCase):
             ("11", False, "!skip", "33", None, False),
             ("22", True, "!skip", "33", None, False),
             ("22", True, "!stop", "33", "33", False),
-            ("33", True, "!skip", "33", None, False),
+            ("33", True, "!skip", "33", "44", True),
+            ("33", False, "!skip", "33", None, False),
+            ("33", True, "!skip", "44", "33", False),
+            ("33", True, "!skip", None, "33", False),
             ("33", True, "!stop", "33", "33", False),
         )
         for actor, verified, command, current, queued, allowed in cases:
             with self.subTest(actor=actor, verified=verified, command=command, current=current, queued=queued):
                 radio = Radio()
-                radio.current = {"requester_id": current}
+                if current is not None:
+                    radio.current = {"requester_id": current}
                 if queued:
                     radio.queue.put_nowait({"requester_id": queued})
                 radio.interrupt = Mock()
