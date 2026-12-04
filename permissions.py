@@ -8,6 +8,13 @@ from state_store import StateStore
 
 OWNER_ID = "214900673"
 OWNER_NAME = "Ramzy"
+OWNER_NAMES = {OWNER_ID: OWNER_NAME, "330286535": "Ramsei"}
+OWNER_IDS = frozenset(OWNER_NAMES)
+OWNER_LABELS = " and ".join(f"@{name}" for name in OWNER_NAMES.values())
+
+
+def is_owner(uid):
+    return str(uid) in OWNER_IDS
 
 # Only authenticated Discord entry points construct this marker. IMVU packets
 # always produce ordinary tuples and cannot claim remote owner provenance.
@@ -38,7 +45,7 @@ class Permissions:
         self.room_moderation = {}
         self.owner_blocked = set()
         self.owner_only = False
-        self.names = {OWNER_ID: OWNER_NAME}
+        self.names = OWNER_NAMES.copy()
         self.store = StateStore("permissions", self.path)
         try:
             data = self.store.load()
@@ -69,7 +76,7 @@ class Permissions:
         else:
             # Optional migration seed, only on the first start without a saved file.
             self.admins = self.ids([s.strip() for s in os.getenv("ADMIN_IDS", "").split(",") if s.strip()])
-        self.owner_blocked.discard(OWNER_ID)
+        self.owner_blocked.difference_update(OWNER_IDS)
         # Old files had no room attribution. Import those grants into the main
         # room once, then use explicit room IDs even if the main room changes.
         if self.admins or self.blocked:
@@ -78,10 +85,10 @@ class Permissions:
             blocked.update(self.blocked)
         self.admins, self.blocked = self.room_moderation.setdefault(self.default_room, (set(), set()))
         for admins, blocked in self.room_moderation.values():
-            admins.discard(OWNER_ID)
-            blocked.difference_update(admins | {OWNER_ID})
-        self.mods.discard(OWNER_ID)
-        self.names[OWNER_ID] = OWNER_NAME
+            admins.difference_update(OWNER_IDS)
+            blocked.difference_update(admins | OWNER_IDS)
+        self.mods.difference_update(OWNER_IDS)
+        self.names.update(OWNER_NAMES)
         if data is None:
             try:
                 self.save()
@@ -107,19 +114,19 @@ class Permissions:
         self.mods = values
 
     def is_mod(self, uid):
-        return str(uid) == OWNER_ID or str(uid) in self.mods
+        return is_owner(uid) or str(uid) in self.mods
 
     def is_admin(self, uid, room=None):
-        return str(uid) == OWNER_ID or str(uid) in self.moderation(room)[0]
+        return is_owner(uid) or str(uid) in self.moderation(room)[0]
 
     def globally_allowed(self, uid):
-        return str(uid) == OWNER_ID or (not self.owner_only and str(uid) not in self.owner_blocked)
+        return is_owner(uid) or (not self.owner_only and str(uid) not in self.owner_blocked)
 
     def allowed(self, uid, room=None):
         return self.globally_allowed(uid) and (self.is_mod(uid) or str(uid) not in self.moderation(room)[1])
 
     def _relevant_ids(self):
-        relevant = self.mods | self.owner_blocked | {OWNER_ID}
+        relevant = self.mods | self.owner_blocked | OWNER_IDS
         for admins, blocked in self.room_moderation.values():
             relevant.update(admins | blocked)
         return relevant
@@ -157,15 +164,15 @@ class Permissions:
         if not self.allowed(actor, room):
             return "This account is blocked from using the bot."
         if command in OWNER_COMMANDS or command == "!language":
-            return None if actor == OWNER_ID else "Only owner @Ramzy can use this command."
+            return None if is_owner(actor) else "Only the bot owners can use this command."
         if command in ROOM_COMMANDS:
-            return None if self.is_mod(actor) else "Room controls require the Mod role granted by owner @Ramzy."
+            return None if self.is_mod(actor) else "Room controls require the Mod role granted by a bot owner."
         if command in {"!addmod", "!removemod"}:
-            return None if actor == OWNER_ID else "Only owner @Ramzy can add or remove Mods."
+            return None if is_owner(actor) else "Only the bot owners can add or remove Mods."
         if command == "!mods":
-            return None if self.is_mod(actor) else "Only owner @Ramzy and Mods can list Mods."
+            return None if self.is_mod(actor) else "Only bot owners and Mods can list Mods."
         if command in {"!addadmin", "!removeadmin"}:
-            return None if self.is_mod(actor) else "Only owner @Ramzy and Mods can add or remove room admins."
+            return None if self.is_mod(actor) else "Only bot owners and Mods can add or remove room admins."
         if command == "!admins" and self.is_mod(actor):
             return None
         if not self.is_admin(actor, room):
@@ -196,31 +203,31 @@ class Permissions:
             except OSError:
                 self.owner_only = before_mode
                 return "Could not save owner-only mode; no change applied."
-            return "Owner-only mode " + ("ON: only @Ramzy can use the bot." if self.owner_only else "OFF: normal permissions restored.")
+            return "Owner-only mode " + (f"ON: only {OWNER_LABELS} can use the bot." if self.owner_only else "OFF: normal permissions restored.")
         if command == "!ownerblocked":
             return "Owner-blocked: " + (", ".join(self.label(uid) for uid in sorted(self.owner_blocked)[:12]) or "none")
         if command == "!admins":
             names = [self.label(uid) for uid in sorted(self.moderation(room)[0])[:12]]
-            return "Owner: @Ramzy | Room " + (room or self.default_room) + " admins: " + (", ".join(names) or "none")
+            return f"Owners: {OWNER_LABELS} | Room " + (room or self.default_room) + " admins: " + (", ".join(names) or "none")
         if command == "!blocked":
             names = [self.label(uid) for uid in sorted(self.moderation(room)[1])[:12]]
             return "🚫 Blocked in this room: " + (", ".join(names) or "none")
         if command == "!mods":
             names = [self.label(uid) for uid in sorted(self.mods)[:12]]
-            return "Mods (all rooms): " + (", ".join(names) or "none") + " | Owner: @Ramzy"
+            return "Mods (all rooms): " + (", ".join(names) or "none") + f" | Owners: {OWNER_LABELS}"
         if not re.fullmatch(r"[1-9]\d*", target):
             return f"اكتب اسم الحساب بعد الأمر، مثال: {command} Username 🔎"
-        if target == OWNER_ID:
+        if is_owner(target):
             return "صلاحيات صاحب البوت ثابتة ومينفعش تتغير من الشات 👑"
         admins, blocked = self.room_moderation.setdefault(room or self.default_room, (set(), set()))
         if command == "!block" and target in admins:
             return "مينفعش تمنع أدمن. صاحب البوت يشيل رتبته الأول 🛡️"
         if command == "!block" and target in self.mods:
-            return "Mods cannot be room-blocked. Only @Ramzy can use !ownerblock Username."
+            return "Mods cannot be room-blocked. Only a bot owner can use !ownerblock Username."
         if command == "!addmod" and target in blocked:
             return "That account is blocked. Use !unblock Username before granting Mod access."
         if target in self.owner_blocked and command in {"!unblock", "!addadmin", "!addmod"}:
-            return "This account is owner-blocked. Only @Ramzy can use !ownerunblock Username."
+            return "This account is owner-blocked. Only a bot owner can use !ownerunblock Username."
         before = self.owner_blocked.copy(), admins.copy(), self.mods.copy(), blocked.copy(), self.names.copy()
         if username is not None:
             if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,40}", username):
@@ -229,7 +236,7 @@ class Permissions:
         label = self.label(target)
         if command == "!ownerblock":
             self.owner_blocked.add(target)
-            reply = f"Owner-blocked {label}. Only @Ramzy can remove this block."
+            reply = f"Owner-blocked {label}. Only a bot owner can remove this block."
         elif command == "!ownerunblock":
             self.owner_blocked.discard(target)
             reply = f"Owner block removed from {label}. Normal permissions now apply."
@@ -283,4 +290,3 @@ def normalize_management_message(text):
     if parts and parts[0].startswith(("/", "!")) and "!" + parts[0][1:].lower() in MANAGEMENT_COMMANDS | ROOM_COMMANDS:
         return canonical_management_command("!" + parts[0][1:].lower()) + (" " + parts[1] if len(parts) > 1 else "")
     return text
-

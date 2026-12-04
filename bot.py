@@ -16,7 +16,7 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 from personality import ALIASES, Social
-from permissions import OwnerCommand, REMOTE_OWNER_ROOM, actor_present, OWNER_ID, Permissions, MANAGEMENT_COMMANDS, ROOM_COMMANDS, normalize_management_message, canonical_management_command
+from permissions import OwnerCommand, REMOTE_OWNER_ROOM, actor_present, OWNER_ID, is_owner, Permissions, MANAGEMENT_COMMANDS, ROOM_COMMANDS, normalize_management_message, canonical_management_command
 from identity import resolve_username, UserLookupError
 from state_store import StateStore
 from wardrobe import load_named_outfit, OutfitError
@@ -1205,7 +1205,7 @@ class Bot:
             query = "" if listing else args[0]
             if target_room != self.room:
                 if not verified or not self.permissions.is_mod(uid):
-                    await self.say("Only @Ramzy and Mods can manage admins in another room.")
+                    await self.say("Only bot owners and Mods can manage admins in another room.")
                     return
                 manager = self.room_manager
                 known_rooms = (set(getattr(manager, "desired_rooms", ())) |
@@ -1396,9 +1396,15 @@ class Bot:
                         if reply:
                             await self.say(reply)
                 elif cmd in {"!skip", "!stop"}:
-                    if self.radio.current and self.radio.current.get("requester_id") == OWNER_ID and (str(uid) != OWNER_ID or not verified):
-                        await self.say("Only @Ramzy can skip or stop the owner's music.")
-                        continue
+                    if not (verified and is_owner(uid)):
+                        protected = is_owner((self.radio.current or {}).get("requester_id"))
+                        if cmd == "!stop":
+                            protected = protected or any(
+                                is_owner(track.get("requester_id")) for track in self.radio.queue._queue
+                            )
+                        if protected:
+                            await self.say("Only the bot owners can skip or stop music requested by an owner.")
+                            continue
                     if cmd == "!stop":
                         while not self.radio.queue.empty():
                             self.radio.queue.get_nowait()
@@ -1579,5 +1585,3 @@ if __name__ == "__main__":
         # Deliberately avoid tracebacks containing authentication or signed media URLs.
         LOG.error("Startup stopped: %s", str(error) if isinstance(error, RuntimeError) else type(error).__name__)
         sys.exit(1)
-
-

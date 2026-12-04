@@ -5,7 +5,7 @@ import re
 from urllib.parse import urlparse
 
 from identity import resolve_username, UserLookupError
-from permissions import OWNER_ID, actor_present
+from permissions import actor_present, is_owner
 
 API = "https://api.imvu.com"
 LOG = logging.getLogger("ramsei.moderation")
@@ -56,7 +56,7 @@ def authorized(bot, actor, moderators):
 
 
 def protected(bot, target, moderators):
-    return (target in {OWNER_ID, bot.user_id, bot.room.split("-")[0]} or target in moderators
+    return (is_owner(target) or target in {bot.user_id, bot.room.split("-")[0]} or target in moderators
             or bot.permissions.is_mod(target)
             or any(target in admins for admins, _ in bot.permissions.room_moderation.values()))
 
@@ -117,4 +117,3 @@ async def boot_user(bot, actor, verified, query):
     except Exception as error:
         LOG.warning("Boot request could not finish: room=%s type=%s", bot.room, type(error).__name__)
         await bot.say("IMVU could not complete the boot. Check the bot's native room-moderator permission and try again.")
-
