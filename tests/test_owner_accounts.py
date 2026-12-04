@@ -44,15 +44,23 @@ class OwnerAccountTests(unittest.IsolatedAsyncioTestCase):
         perms.manage(OWNER_ID, True, "!ownerblock", RAMSEI_ID)
         self.assertNotIn(RAMSEI_ID, perms.owner_blocked)
 
-    async def test_only_verified_owners_can_skip_or_stop_owner_music(self):
+    async def test_only_verified_mods_and_owners_can_skip_or_stop(self):
+        perms = Permissions(default_room="1-1")
+        perms.manage(OWNER_ID, True, "!addmod", "11", "Moderator")
+        perms.manage(OWNER_ID, True, "!addadmin", "22", "RoomAdmin")
         cases = (
-            ("22", True, "!skip", RAMSEI_ID, None, False),
+            ("11", True, "!skip", RAMSEI_ID, None, False),
             (RAMSEI_ID, False, "!stop", RAMSEI_ID, None, False),
-            ("22", True, "!stop", "22", RAMSEI_ID, False),
+            ("11", True, "!stop", "33", RAMSEI_ID, False),
             (RAMSEI_ID, True, "!skip", OWNER_ID, None, True),
             (OWNER_ID, True, "!stop", RAMSEI_ID, None, True),
-            ("22", True, "!skip", "22", RAMSEI_ID, True),
-            ("22", True, "!stop", "22", None, True),
+            ("11", True, "!skip", "33", RAMSEI_ID, True),
+            ("11", True, "!stop", "33", None, True),
+            ("11", False, "!skip", "33", None, False),
+            ("22", True, "!skip", "33", None, False),
+            ("22", True, "!stop", "33", "33", False),
+            ("33", True, "!skip", "33", None, False),
+            ("33", True, "!stop", "33", "33", False),
         )
         for actor, verified, command, current, queued, allowed in cases:
             with self.subTest(actor=actor, verified=verified, command=command, current=current, queued=queued):
@@ -61,7 +69,7 @@ class OwnerAccountTests(unittest.IsolatedAsyncioTestCase):
                 if queued:
                     radio.queue.put_nowait({"requester_id": queued})
                 radio.interrupt = Mock()
-                bot = Bot(radio, room="1-1", permissions=Permissions(default_room="1-1"))
+                bot = Bot(radio, room="1-1", permissions=perms)
                 bot.say = AsyncMock()
                 worker = asyncio.create_task(bot.command_worker())
                 try:
