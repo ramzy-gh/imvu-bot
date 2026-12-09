@@ -594,17 +594,30 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(community.callback.await_args.args[2]["flags"], 64)
         community.followup.assert_awaited_once()
 
-    async def test_rate_limit_delay_is_observed_without_exposing_token(self):
-        response = SimpleNamespace(status=429, headers={"Retry-After": "65"},
-                                   json=AsyncMock(return_value={"retry_after": 65}))
-        cm = Mock()
-        cm.__aenter__ = AsyncMock(return_value=response)
-        cm.__aexit__ = AsyncMock(return_value=False)
-        self.bridge.session = SimpleNamespace(request=Mock(return_value=cm))
-        with self.assertRaises(DiscordError) as caught:
-            await self.bridge.api("GET", "/users/@me")
-        self.assertEqual(caught.exception.delay, 65)
-        self.assertNotIn(self.bridge.token, str(caught.exception))
+    async def test_rate_limit_retries_same_request_after_cooldown(self):
+        for body in ({"retry_after": 62}, ValueError("non-JSON rate limit response")):
+            with self.subTest(body=body):
+                self.bridge.not_before = 0
+                limited = SimpleNamespace(status=429, headers={"Retry-After": "65"})
+                if isinstance(body, dict):
+                    limited.json = AsyncMock(return_value=body)
+                else:
+                    limited.json = AsyncMock(side_effect=body)
+                allowed = SimpleNamespace(status=200, headers={}, json=AsyncMock(return_value={"id": "222222222"}))
+                cm = Mock()
+                cm.__aenter__ = AsyncMock(side_effect=[limited, allowed])
+                cm.__aexit__ = AsyncMock(return_value=False)
+                request = Mock(return_value=cm)
+                self.bridge.session = SimpleNamespace(request=request)
+                with (patch("discord_bridge.time", SimpleNamespace(monotonic=lambda: 100)),
+                      patch("discord_bridge.asyncio.sleep", new_callable=AsyncMock) as sleep,
+                      self.assertLogs("ramsei.discord", "WARNING") as logs):
+                    result = await self.bridge.api("GET", "/users/@me")
+                self.assertEqual(result, {"id": "222222222"})
+                self.assertEqual([call.args[0] for call in sleep.await_args_list], [0, 65])
+                self.assertEqual(len(request.call_args_list), 2)
+                self.assertEqual(request.call_args_list[0], request.call_args_list[1])
+                self.assertNotIn(self.bridge.token, "\n".join(logs.output))
 
     async def test_community_setup_reuses_channels_roles_and_commands(self):
         community = DiscordCommunity(self.bridge)
