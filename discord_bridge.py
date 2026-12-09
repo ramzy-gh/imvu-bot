@@ -256,29 +256,42 @@ class DiscordBridge:
             await self.persist()
 
     async def api(self, method, path, **kwargs):
-        # One shared gate observes Discord's dynamic route and global limits.
-        async with self.http_lock:
-            await asyncio.sleep(max(0, self.not_before - time.monotonic()))
-            try:
-                async with self.session.request(method, "https://discord.com/api/v10" + path,
-                        headers={"Authorization": "Bot " + self.token,
-                                 "User-Agent": "DiscordBot (https://ramzybots.site, 1.0)"},
-                        timeout=aiohttp.ClientTimeout(total=25, connect=8), **kwargs) as response:
-                    if response.status == 204:
-                        return {}
-                    data = await response.json(content_type=None)
-                    if response.headers.get("X-RateLimit-Remaining") == "0":
-                        delay = float(response.headers.get("X-RateLimit-Reset-After", 1))
-                        self.not_before = max(self.not_before, time.monotonic() + delay)
-                    if response.status == 429:
-                        delay = float(data.get("retry_after", response.headers.get("Retry-After", 5)))
-                        self.not_before = max(self.not_before, time.monotonic() + delay)
-                        raise DiscordError(429, delay)
-                    if response.status >= 400:
-                        raise DiscordError(response.status, 60 if response.status in {401, 403, 404} else 5)
-                    return data
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, KeyError):
-                raise DiscordError() from None
+        # Keep retries within the request so a rate limit cannot stop the Gateway.
+        while True:
+            async with self.http_lock:
+                await asyncio.sleep(max(0, self.not_before - time.monotonic()))
+                try:
+                    async with self.session.request(method, "https://discord.com/api/v10" + path,
+                            headers={"Authorization": "Bot " + self.token,
+                                     "User-Agent": "DiscordBot (https://ramzybots.site, 1.0)"},
+                            timeout=aiohttp.ClientTimeout(total=25, connect=8), **kwargs) as response:
+                        if response.status == 204:
+                            return {}
+                        if response.status == 429:
+                            await self.back_off(response)
+                            continue
+                        if response.status >= 400:
+                            raise DiscordError(response.status, 60 if response.status in {401, 403, 404} else 5)
+                        if response.headers.get("X-RateLimit-Remaining") == "0":
+                            delay = float(response.headers.get("X-RateLimit-Reset-After", 1))
+                            self.not_before = max(self.not_before, time.monotonic() + delay)
+                        return await response.json(content_type=None)
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, KeyError):
+                    raise DiscordError() from None
+
+    async def back_off(self, response):
+        body = None
+        with contextlib.suppress(ValueError, aiohttp.ContentTypeError):
+            body = await response.json(content_type=None)
+        delays = []
+        for value in (response.headers.get("Retry-After"), body.get("retry_after") if isinstance(body, dict) else None):
+            with contextlib.suppress(TypeError, ValueError, OverflowError):
+                delay = float(value)
+                if math.isfinite(delay) and delay >= 0:
+                    delays.append(delay)
+        delay = max(1, max(delays, default=60))
+        self.not_before = max(self.not_before, time.monotonic() + delay)
+        LOG.warning("Discord rate limited a relay request; retrying in %.1f seconds", delay)
 
     async def send(self, text, *, channel=None, **kwargs):
         # IMVU text must never cause Discord mentions or link-preview fetches.
