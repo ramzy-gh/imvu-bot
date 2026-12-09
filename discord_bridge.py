@@ -235,16 +235,8 @@ class DiscordBridge:
                 self.last_overflow = time.monotonic()
         self.sequence += 1
         text = text.encode("utf-8", errors="replace").decode("utf-8")
-        
-        # --- THE FIX FOR WHISPERS ---
-        # We check if 'whispers' is in the text to distinguish it from a regular shout
-        if "whispers" in text.lower():
-            formatted_text = f"**Whisper:** {text[:600]}" 
-        else:
-            formatted_text = text[:600]
-            
         self.outbox.append({"id": self.sequence, "room": str(room), "uid": str(uid),
-            "text": formatted_text, "at": time.time(), "name": username if isinstance(username, str)
+            "text": text[:600], "at": time.time(), "name": username if isinstance(username, str)
             and re.fullmatch(r"[A-Za-z0-9_]{1,40}", username) else None})
         self.wake.set()
 
