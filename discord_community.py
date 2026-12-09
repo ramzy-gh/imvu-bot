@@ -159,7 +159,7 @@ class DiscordCommunity:
             topic="Private customer trial requests. Trials begin on the first successful IMVU connection."))["id"]
         await self.ops.setup()
         for room in list(self.bridge.manager.rooms):
-            await self.room_channel(room)
+            await self.room_channel(room, for_delivery=True)
         commands = [{"name": "rooms", "description": "List connected IMVU rooms", "type": 1},
                     {"name": "status", "description": "Check the relay and pending messages", "type": 1},
                     {"name": "help", "description": "Show owner commands", "type": 1},
@@ -179,26 +179,44 @@ class DiscordCommunity:
         if sorted([normalize(c) for c in current], key=lambda c: c["name"]) != sorted(commands, key=lambda c: c["name"]):
             await self.api("PUT", f"/applications/{self.bot_id}/guilds/{self.guild}/commands", json=commands)
 
-    async def room_channel(self, room):
+    async def room_channel(self, room, *, for_delivery=False):
+        if for_delivery and room in self.room_channels:
+            return self.room_channels[room]
         async with self.room_lock:
             entry = self.bridge.manager.rooms.get(room)
             title = str(getattr(entry[0], "room_name", room) or room) if entry else room
             slug = re.sub(r"[^\w-]+", "-", title.casefold()).strip("-_") if title != room else "room"
             name = (slug or "room")[:99-len(room)].rstrip("-_") + "-" + room
             topic = self.bridge.header(room) + " | ramzydc: type here to send to IMVU. All other viewers are read-only."
-            if room in self.room_channels and self.room_labels.get(room) == (name, topic):
+            label = (name, topic)
+            if room in self.room_channels and (for_delivery or self.room_labels.get(room) == label):
                 return self.room_channels[room]
-            old = next((c for c in self.channels if c.get("type") == 0 and
-                        c.get("parent_id") == self.categories["IMVU ROOM LOGS"] and
-                        (c.get("id") == self.room_channels.get(room) or c.get("name") == "room-" + room
-                         or c.get("name", "").endswith("-" + room))), None)
-            if old and old.get("name") != name:
-                old.update(await self.api("PATCH", "/channels/" + old["id"], json={"name": name}))
-            channel = await self.ensure_channel(name, parent=self.categories["IMVU ROOM LOGS"],
-                private=True, topic=topic)
+            parent = self.categories["IMVU ROOM LOGS"]
+            channel = next((c for c in self.channels if c.get("type") == 0 and c.get("parent_id") == parent
+                            and (c.get("id") == self.room_channels.get(room)
+                                 or c.get("name", "").endswith("-" + room))), None)
+            if channel is None:
+                channel = await self.ensure_channel(name, parent=parent, private=True, topic=topic)
+                self.room_labels[room] = label
+            else:
+                path = "/channels/" + channel["id"]
+                existing = channel.get("permission_overwrites", [])
+                required = self.private_overwrites(existing)
+                if sorted(existing, key=lambda rule: rule["id"]) != sorted(required, key=lambda rule: rule["id"]):
+                    channel.update(await self.api("PATCH", path, json={"permission_overwrites": required}))
+                if not for_delivery and title != room:
+                    patch = {key: value for key, value in (("name", name), ("topic", topic))
+                             if channel.get(key) != value}
+                    try:
+                        if patch:
+                            channel.update(await self.api("PATCH", path, json=patch, wait_for_rate_limit=False))
+                    except DiscordError as error:
+                        if error.code != 429:
+                            raise
+                    else:
+                        self.room_labels[room] = label
             self.room_channels[room] = channel["id"]
-            self.room_labels[room] = (name, topic)
-            return self.room_channels[room]
+            return channel["id"]
 
     def log_buttons(self, room):
         return [row(button("Reply to IMVU", "reply|" + room, style=1), button("Room Controls", "control|" + room))]

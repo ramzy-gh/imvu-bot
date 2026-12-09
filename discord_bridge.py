@@ -67,6 +67,8 @@ class DiscordBridge:
         self.save_lock = asyncio.Lock()
         self.http_lock = asyncio.Lock()
         self.not_before = 0
+        self.rate_buckets = {}
+        self.bucket_deadlines = {}
         self.last_overflow = -60
         self.choices = {}
         self.telegram_imported = False
@@ -255,43 +257,68 @@ class DiscordBridge:
         if self.enabled:
             await self.persist()
 
-    async def api(self, method, path, **kwargs):
-        # Keep retries within the request so a rate limit cannot stop the Gateway.
+    async def api(self, method, path, *, wait_for_rate_limit=True, **kwargs):
+        parts = path.strip("/").split("/")
+        route = (method, tuple(":id" if part.isdecimal() or (parts[0] == "webhooks" and i == 2) else part
+                               for i, part in enumerate(parts)))
+        major = tuple(parts[:2]) if parts[0] in {"channels", "guilds", "webhooks"} else ()
+        if parts[0] == "webhooks" and len(parts) > 2:
+            major += (hashlib.sha256(parts[2].encode()).hexdigest(),)
         while True:
             async with self.http_lock:
-                await asyncio.sleep(max(0, self.not_before - time.monotonic()))
-                try:
-                    async with self.session.request(method, "https://discord.com/api/v10" + path,
-                            headers={"Authorization": "Bot " + self.token,
-                                     "User-Agent": "DiscordBot (https://ramzybots.site, 1.0)"},
-                            timeout=aiohttp.ClientTimeout(total=25, connect=8), **kwargs) as response:
-                        if response.status == 204:
-                            return {}
-                        if response.status == 429:
-                            await self.back_off(response)
-                            continue
-                        if response.status >= 400:
-                            raise DiscordError(response.status, 60 if response.status in {401, 403, 404} else 5)
-                        if response.headers.get("X-RateLimit-Remaining") == "0":
-                            delay = float(response.headers.get("X-RateLimit-Reset-After", 1))
-                            self.not_before = max(self.not_before, time.monotonic() + delay)
-                        return await response.json(content_type=None)
-                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, KeyError):
-                    raise DiscordError() from None
+                bucket = (self.rate_buckets.get(route, route), major)
+                delay = max(self.not_before, self.bucket_deadlines.get(bucket, 0)) - time.monotonic()
+                if delay <= 0:
+                    try:
+                        async with self.session.request(method, "https://discord.com/api/v10" + path,
+                                headers={"Authorization": "Bot " + self.token,
+                                         "User-Agent": "DiscordBot (https://ramzybots.site, 1.0)"},
+                                timeout=aiohttp.ClientTimeout(total=25, connect=8), **kwargs) as response:
+                            bucket_id = response.headers.get("X-RateLimit-Bucket")
+                            if bucket_id:
+                                self.rate_buckets[route] = bucket_id
+                                bucket = (bucket_id, major)
+                            if response.status == 429:
+                                await self.back_off(response, bucket, route)
+                                continue
+                            if response.status >= 400:
+                                raise DiscordError(response.status, 60 if response.status in {401, 403, 404} else 5)
+                            if response.headers.get("X-RateLimit-Remaining") == "0":
+                                reset_after = float(response.headers.get("X-RateLimit-Reset-After", 1))
+                                self.bucket_deadlines[bucket] = time.monotonic() + reset_after
+                            return {} if response.status == 204 else await response.json(content_type=None)
+                    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, KeyError):
+                        raise DiscordError() from None
+            if not wait_for_rate_limit:
+                raise DiscordError(429, delay)
+            await asyncio.sleep(delay)
 
-    async def back_off(self, response):
-        body = None
+    async def back_off(self, response, bucket, route):
+        body = {}
         with contextlib.suppress(ValueError, aiohttp.ContentTypeError):
-            body = await response.json(content_type=None)
+            data = await response.json(content_type=None)
+            if isinstance(data, dict):
+                body = data
         delays = []
-        for value in (response.headers.get("Retry-After"), body.get("retry_after") if isinstance(body, dict) else None):
+        for value in (response.headers.get("Retry-After"), body.get("retry_after"),
+                      response.headers.get("X-RateLimit-Reset-After")):
             with contextlib.suppress(TypeError, ValueError, OverflowError):
                 delay = float(value)
                 if math.isfinite(delay) and delay >= 0:
                     delays.append(delay)
         delay = max(1, max(delays, default=60))
-        self.not_before = max(self.not_before, time.monotonic() + delay)
-        LOG.warning("Discord rate limited a relay request; retrying in %.1f seconds", delay)
+        deadline = time.monotonic() + delay
+        scope = response.headers.get("X-RateLimit-Scope")
+        if (scope == "global" or response.headers.get("X-RateLimit-Global") == "true"
+                or body.get("global") is True
+                or (body.get("global") is not False and scope not in {"shared", "user"}
+                    and not response.headers.get("X-RateLimit-Bucket"))):
+            self.not_before = max(self.not_before, deadline)
+            scope = "global"
+        else:
+            self.bucket_deadlines[bucket] = max(self.bucket_deadlines.get(bucket, 0), deadline)
+        LOG.warning("Discord rate limited %s /%s; scope=%s retry in %.1f seconds",
+                    route[0], "/".join(route[1]), scope or "route", delay)
 
     async def send(self, text, *, channel=None, **kwargs):
         # IMVU text must never cause Discord mentions or link-preview fetches.
@@ -392,7 +419,7 @@ class DiscordBridge:
             if not ids:
                 raise ValueError("Discord batch did not fit")
             if self.community:
-                channel = await self.community.room_channel(room)
+                channel = await self.community.room_channel(room, for_delivery=True)
                 nonce = hashlib.sha256((self.store.key + ":" + room + ":" + str(min(ids)) + ":" + str(max(ids))).encode()).hexdigest()[:24]
                 sent = await self.send(text, channel=channel, components=self.community.log_buttons(room),
                                        nonce=nonce, enforce_nonce=True)
