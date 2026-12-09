@@ -609,15 +609,81 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
                 cm.__aexit__ = AsyncMock(return_value=False)
                 request = Mock(return_value=cm)
                 self.bridge.session = SimpleNamespace(request=request)
-                with (patch("discord_bridge.time", SimpleNamespace(monotonic=lambda: 100)),
-                      patch("discord_bridge.asyncio.sleep", new_callable=AsyncMock) as sleep,
+                now = 100
+
+                async def advance_clock(delay):
+                    nonlocal now
+                    now += delay
+
+                with (patch("discord_bridge.time", SimpleNamespace(monotonic=lambda: now)),
+                      patch("discord_bridge.asyncio.sleep", new_callable=AsyncMock, side_effect=advance_clock) as sleep,
                       self.assertLogs("ramsei.discord", "WARNING") as logs):
                     result = await self.bridge.api("GET", "/users/@me")
                 self.assertEqual(result, {"id": "222222222"})
-                self.assertEqual([call.args[0] for call in sleep.await_args_list], [0, 65])
+                self.assertEqual([call.args[0] for call in sleep.await_args_list], [65])
                 self.assertEqual(len(request.call_args_list), 2)
                 self.assertEqual(request.call_args_list[0], request.call_args_list[1])
                 self.assertNotIn(self.bridge.token, "\n".join(logs.output))
+
+    async def test_channel_edit_limit_leaves_message_post_available(self):
+        limited = SimpleNamespace(status=429, headers={
+            "Retry-After": "597", "X-RateLimit-Scope": "shared", "X-RateLimit-Bucket": "channel-edit"},
+            json=AsyncMock(return_value={"global": False}))
+        sent = SimpleNamespace(status=200, headers={"X-RateLimit-Bucket": "create-message"},
+                               json=AsyncMock(return_value={"id": "222222222"}))
+        cm = Mock()
+        cm.__aenter__ = AsyncMock(side_effect=[limited, sent])
+        cm.__aexit__ = AsyncMock(return_value=False)
+        request = Mock(return_value=cm)
+        self.bridge.session = SimpleNamespace(request=request)
+        with patch("discord_bridge.time", SimpleNamespace(monotonic=lambda: 100)):
+            with self.assertRaises(DiscordError) as caught:
+                await self.bridge.api("PATCH", "/channels/888888888", wait_for_rate_limit=False,
+                                      json={"name": "new-name"})
+            self.assertEqual(caught.exception.delay, 597)
+            message = await self.bridge.api("POST", "/channels/888888888/messages", json={"content": "chat"})
+        self.assertEqual(message["id"], "222222222")
+        self.assertEqual(request.call_count, 2)
+
+    async def test_global_limit_applies_to_message_post(self):
+        limited = SimpleNamespace(status=429, headers={"Retry-After": "60", "X-RateLimit-Scope": "global"},
+                                  json=AsyncMock(return_value={"global": True}))
+        cm = Mock()
+        cm.__aenter__ = AsyncMock(return_value=limited)
+        cm.__aexit__ = AsyncMock(return_value=False)
+        request = Mock(return_value=cm)
+        self.bridge.session = SimpleNamespace(request=request)
+        with patch("discord_bridge.time", SimpleNamespace(monotonic=lambda: 100)):
+            with self.assertRaises(DiscordError):
+                await self.bridge.api("PATCH", "/channels/888888888", wait_for_rate_limit=False)
+            with self.assertRaises(DiscordError) as caught:
+                await self.bridge.api("POST", "/channels/888888888/messages", wait_for_rate_limit=False)
+        self.assertEqual(caught.exception.delay, 60)
+        request.assert_called_once()
+
+    async def test_deliver_uses_existing_private_channel_while_rename_is_limited(self):
+        community = self.community()
+        community.room_channels.clear()
+        community.categories["IMVU ROOM LOGS"] = "777777777"
+        channel = {"id": "888888888", "type": 0, "name": "old-name-123-2", "parent_id": "777777777",
+                   "permission_overwrites": community.private_overwrites()}
+        community.channels = [channel]
+        community.api = AsyncMock(side_effect=DiscordError(429, 597))
+        self.bridge.community = community
+        self.second.room_name = "New room name"
+
+        self.assertEqual(await community.room_channel("123-2"), "888888888")
+        community.api.assert_awaited_once()
+        self.assertFalse(community.api.await_args.kwargs["wait_for_rate_limit"])
+        self.assertEqual(channel["name"], "old-name-123-2")
+        self.bridge.record("123-2", "7", "room chat", username="Player")
+        self.bridge.persist = AsyncMock()
+        self.bridge.send.side_effect = DiscordError()
+        with self.assertRaises(DiscordError):
+            await self.bridge.deliver()
+        self.assertIn("@Player: room chat", self.bridge.send.await_args.args[0])
+        self.assertEqual(self.bridge.send.await_args.kwargs["channel"], "888888888")
+        community.api.assert_awaited_once()
 
     async def test_community_setup_reuses_channels_roles_and_commands(self):
         community = DiscordCommunity(self.bridge)
