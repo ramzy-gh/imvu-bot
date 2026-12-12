@@ -135,12 +135,7 @@ class TelegramControls:
                     choice = self.choices.pop(value, None)
                     if not choice or choice[1] != room:
                         raise ValueError("Song choice expired or already used. Search again.")
-                    try:
-                        await self.add_track(room, choice[2]["url"])
-                    except RuntimeError as error:
-                        if getattr(error, "reason", None) != "youtube_blocked":
-                            raise
-                        await self.search(room, choice[2].get("search_query", choice[2]["title"]), soundcloud=True)
+                    await self.add_track(room, choice[2]["url"])
                 else:
                     if action == "stop":
                         while not bot.radio.queue.empty():
@@ -158,7 +153,7 @@ class TelegramControls:
             raise ValueError("Room is reconnecting.")
         if bot.radio.queue.full():
             raise ValueError("Music queue is full.")
-        track = await bot.radio.lookup(query)
+        track = await bot.radio.request_track(query)
         if self.manager.rooms.get(room, (None,))[0] is not bot or not bot.connected or not bot.chat_ready:
             raise ValueError("Room disconnected while loading the song.")
         if bot.radio.queue.full():
@@ -170,10 +165,10 @@ class TelegramControls:
             bot.radio.interrupt()
         await self.send(self.bridge.room_header(room) + "\nQueued: " + str(track["title"])[:180])
 
-    async def search(self, room, query, soundcloud=False):
+    async def search(self, room, query):
         radio = self.manager.rooms[room][0].radio
         await self.send(self.bridge.room_header(room) + "\nSearching for songs…")
-        choices = await (radio.search_soundcloud(query) if soundcloud else radio.search(query))
+        choices = await radio.search(query)
         self.expire()
         rows = []
         for choice in choices[:10]:

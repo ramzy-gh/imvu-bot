@@ -490,7 +490,7 @@ class DiscordBridge:
             elif cmd == "!language":
                 language = await self.manager.set_language(bot, body)
                 await self.send(self.header(room) + "\nLanguage: " + language)
-            elif cmd in {"!play", "!pick", "!np", "!queue", "!skip", "!stop"}:
+            elif cmd in {"!musicstatus", "!play", "!pick", "!np", "!queue", "!skip", "!stop"}:
                 await self.music(bot, cmd, body)
             elif cmd == "!imvu":
                 if not body.startswith("!") or len(body) > 430 or any(ord(c) < 32 for c in body):
@@ -519,7 +519,9 @@ class DiscordBridge:
         room, radio = bot.room, bot.radio
         if not bot.connected or not bot.chat_ready:
             raise ValueError("Room is reconnecting.")
-        if command == "!np":
+        if command == "!musicstatus":
+            await self.send(self.header(room) + "\n" + radio.music_status())
+        elif command == "!np":
             await self.send(self.header(room) + "\n" + (radio.current["title"] if radio.current else "Nothing playing."))
         elif command == "!queue":
             titles = [str(t["title"])[:150] for t in list(radio.queue._queue)[:10]]
@@ -559,7 +561,11 @@ class DiscordBridge:
                     return
             if radio.queue.full():
                 raise ValueError("Music queue is full.")
-            track = await radio.lookup(query)
+            from music_sources import MusicLookupError
+            try:
+                track = await radio.request_track(query)
+            except MusicLookupError as error:
+                raise ValueError(str(error)) from None
             if self.manager.rooms.get(room, (None,))[0] is not bot or not bot.connected or not bot.chat_ready:
                 raise ValueError("Room disconnected while loading the song.")
             if radio.queue.full():

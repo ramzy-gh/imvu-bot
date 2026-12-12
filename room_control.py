@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from aiohttp import web
 from yarl import URL
 
+from music_sources import MusicSources
 from bot import API, Bot, Radio, LoginPaused, supervise
 from permissions import Permissions, actor_present
 from state_store import StateStore
@@ -81,6 +82,7 @@ class RoomManager:
         self.permissions = Permissions(self.default_room)
         self.authentication = Authentication()
         self.rooms = {}
+        self.music_sources = MusicSources()
         self.room_access_check = None
         self.room_registered = None
         self.room_paused = None
@@ -173,7 +175,7 @@ class RoomManager:
                 raise ValueError(f"Maximum {MAX_ROOMS} rooms including the main room. Leave an extra room first.")
             await self.save_rooms(desired)
             self.desired_rooms = desired
-            bot = Bot(Radio(), room, self.permissions, self.authentication, room_manager=self)
+            bot = Bot(Radio(self.music_sources), room, self.permissions, self.authentication, room_manager=self)
             task = asyncio.create_task(self.serve(bot), name="room-" + room)
             self.rooms[room] = (bot, task)
             if self.room_registered:

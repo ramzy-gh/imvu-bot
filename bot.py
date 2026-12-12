@@ -13,6 +13,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import aiohttp
+from music_sources import (MusicLookupError, MusicSources, classify, clean_title,
+                           media_ttl, same_recording)
 from aiohttp import web
 from yarl import URL
 from personality import ALIASES, Social
@@ -160,17 +162,6 @@ def decode_message(packet, queue, members, own_id):
         return None
 
 
-class MusicLookupError(RuntimeError):
-    def __init__(self, reason):
-        self.reason = reason
-        super().__init__({
-            "youtube_blocked": "YouTube is blocking audio from this server. Try a song name for SoundCloud alternatives.",
-            "source_unavailable": "This song source is unavailable. Try another result.",
-            "lookup_failed": "Music lookup failed on the server. Try another result.",
-            "no_results": "No playable alternatives found. Try !play with just the artist and song name.",
-        }[reason])
-
-
 async def capture(*args, timeout=60):
     proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
                                                 stderr=asyncio.subprocess.PIPE)
@@ -179,10 +170,7 @@ async def capture(*args, timeout=60):
         if proc.returncode:
             # Classify internally; never log raw extractor stderr or signed URLs.
             detail = err.decode("utf-8", errors="replace").lower()
-            reason = ("youtube_blocked" if "confirm you" in detail and "bot" in detail else
-                      "source_unavailable" if any(token in detail for token in
-                          ("video unavailable", "not available", "private video", "http error 403")) else
-                      "lookup_failed")
+            reason = classify(detail)
             LOG.warning("Music extraction failed: reason=%s exit=%s", reason, proc.returncode)
             raise MusicLookupError(reason)
         return out
@@ -195,10 +183,18 @@ async def capture(*args, timeout=60):
 
 class Radio:
     IO_TIMEOUT = 20
-    LOOKUP_TIMEOUT = 85
+    LOOKUP_TIMEOUT = 32
     RECOVERY_DELAY = 2
 
-    def __init__(self):
+    def __init__(self, sources=None):
+        self.sources = sources or MusicSources()
+        self.preparing = None
+        self.preload = self.preload_track = None
+        self.notice = None
+        self.announce = None
+        self.youtube_streak = 0
+        self.sc_starts = 0
+        self.sc_enabled = os.getenv("RAMSEI_SOUNDCLOUD", "1") != "0"
         self.queue = asyncio.Queue(maxsize=30)
         self.listeners = set()
         self.current = None
@@ -214,32 +210,51 @@ class Radio:
         self.recent_frames = deque(maxlen=10)  # About 260 ms for decoder startup.
         self.listener_resyncs = 0
         self.source_retries = 0
-        self.youtube_blocked_until = 0
         self.last_frame_at = None
         self.recoveries = 0
 
     @staticmethod
     def lookup_target(query):
-        # Only YouTube search terms / YouTube URLs; no arbitrary remote URL input.
-        if len(query) > 250 or "\n" in query:
+        if not query.strip() or len(query) > 250 or any(ord(c) < 32 for c in query):
             raise ValueError("Use a shorter song name.")
         if re.search(r"\w+://", query):
             from urllib.parse import urlparse
             parsed = urlparse(query)
             if parsed.scheme != "https" or parsed.hostname not in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com", "soundcloud.com", "www.soundcloud.com"}:
                 raise ValueError("Use a song name or an HTTPS YouTube/SoundCloud link.")
-            target = query
+            if parsed.username is not None or parsed.password is not None or parsed.port not in (443, None):
+                raise ValueError("Invalid media URL.")
+            if parsed.hostname in {"soundcloud.com", "www.soundcloud.com"}:
+                if not re.fullmatch(r"/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/?", parsed.path):
+                    raise MusicLookupError("invalid_source")
+                target = "https://soundcloud.com" + parsed.path.rstrip("/")
+            else:
+                video_id = Radio.youtube_video_id(query)
+                if not video_id:
+                    raise MusicLookupError("invalid_source")
+                target = "https://www.youtube.com/watch?v=" + video_id
         elif re.fullmatch(r"soundcloud-track:[0-9]+", query):
             target = "https://api.soundcloud.com/tracks/" + query.split(":")[1]
         else:
             target = "ytsearch1:" + query
         return target
 
+    def require_sc(self, *, playback=False):
+        if not self.sc_enabled:
+            raise MusicLookupError("sc_disabled")
+        if self.youtube_streak < 9 or (not playback and any(
+                t and t.get("provider") == "soundcloud"
+                for t in (self.preparing, *self.queue._queue))):
+            raise MusicLookupError("sc_limit")
+
     async def search_soundcloud(self, query):
-        self.lookup_target(query)
-        data = json.loads(await capture(sys.executable, "-m", "yt_dlp", "--no-warnings",
-            "--flat-playlist", "--skip-download", "--dump-single-json",
-            "--socket-timeout", "15", "--retries", "1", "--", "scsearch10:" + query))
+        self.require_sc()
+        if not self.lookup_target(query).startswith("ytsearch1:"):
+            raise MusicLookupError("invalid_source")
+        async with self.sources.sc_lock:
+            data = json.loads(await capture(sys.executable, "-m", "yt_dlp", "--no-warnings",
+                "--flat-playlist", "--skip-download", "--dump-single-json",
+                "--socket-timeout", "10", "--retries", "0", "--", "scsearch10:" + query, timeout=16))
         choices, seen = [], set()
         for item in data.get("entries", []) or []:
             if not isinstance(item, dict):
@@ -262,12 +277,33 @@ class Radio:
         return choices
 
     async def search(self, query):
+        key = " ".join(query.casefold().split())
+        self.lookup_target(query)
+        async with asyncio.timeout(22), self.sources.search_lock:
+            cached = self.sources.searches.get(key)
+            if cached:
+                return [dict(item) for item in cached]
+            gate = self.sources.search
+            gate.check()
+            try:
+                choices = await self._search(query)
+            except MusicLookupError as error:
+                if error.reason in {"youtube_blocked", "rate_limited"}:
+                    raise gate.fail(error.reason) from None
+                raise
+            gate.reset()
+            self.sources.searches.put(key, choices, 300)
+            for item in choices:
+                self.sources.choices.put(item["url"], item, 900)
+            return [dict(item) for item in choices]
+
+    async def _search(self, query):
         target = self.lookup_target(query)
         if not target.startswith("ytsearch1:"):
             raise ValueError("Search using a song or artist name.")
         data = json.loads(await capture(sys.executable, "-m", "yt_dlp", "--no-warnings",
             "--flat-playlist", "--skip-download", "--dump-single-json",
-            "--socket-timeout", "15", "--retries", "1", "--", "ytsearch10:" + query))
+            "--socket-timeout", "10", "--retries", "0", "--", "ytsearch10:" + query, timeout=16))
         choices, seen = [], set()
         for item in data.get("entries", []) or []:
             if not isinstance(item, dict):
@@ -281,11 +317,11 @@ class Radio:
                 continue
             seen.add(video_id)
             choices.append({"title": " ".join(str(item.get("title") or "Unknown track").split())[:140],
-                            "url": "https://www.youtube.com/watch?v=" + video_id, "search_query": query})
+                            "url": "https://www.youtube.com/watch?v=" + video_id, "duration": duration})
             if len(choices) == 10:
                 break
         if not choices:
-            raise ValueError("No song choices found. Try a more specific song name.")
+            raise ValueError("No matching YouTube songs. Try an artist and song title.")
         return choices
 
     @staticmethod
@@ -303,94 +339,185 @@ class Radio:
             return None
         return candidate if re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate) else None
 
-    @staticmethod
-    def relay_track(data, video_id):
-        if not isinstance(data, dict) or data.get("videoId") != video_id:
-            raise MusicLookupError("source_unavailable")
-        duration = data.get("lengthSeconds")
-        if (data.get("liveNow") or data.get("isUpcoming")
-                or not isinstance(duration, (int, float)) or not 0 < duration <= 900):
-            raise MusicLookupError("source_unavailable")
-        choices = []
-        for item in data.get("adaptiveFormats", []) or []:
-            if not isinstance(item, dict) or not str(item.get("type", "")).startswith("audio/"):
-                continue
-            url = item.get("url")
-            if not isinstance(url, str):
-                continue
-            parsed = urlparse(url)
-            if (parsed.scheme != "https" or parsed.hostname != "yt.chocolatemoo53.com"
-                    or parsed.port not in (None, 443) or parsed.username or parsed.password or parsed.fragment):
-                continue
-            choices.append(item)
-        if not choices:
-            raise MusicLookupError("source_unavailable")
-        # AAC is supported by the existing decoder; other audio formats may also work.
-        selected = next((item for item in choices if str(item.get("itag")) == "140"), choices[0])
-        return {"title": " ".join(str(data.get("title") or "Unknown track").split())[:140],
-                "url": selected["url"], "duration": duration,
-                "source": "https://www.youtube.com/watch?v=" + video_id,
-                "http_headers": {"User-Agent": "Mozilla/5.0"},
-                "provider": "youtube_relay"}
-
-    async def lookup_relay(self, video_id):
-        # Fixed, tested service only. Never forward cookies, login data or room chat.
-        endpoint = "https://yt.chocolatemoo53.com/api/v1/videos/" + video_id + "?local=true"
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-                async with session.get(endpoint, allow_redirects=False) as response:
-                    if response.status != 200:
-                        LOG.warning("YouTube audio relay unavailable: HTTP %s", response.status)
-                        raise MusicLookupError("source_unavailable")
-                    payload = bytearray()
-                    async for chunk in response.content.iter_chunked(65536):
-                        payload.extend(chunk)
-                        if len(payload) > 2_000_000:
-                            raise MusicLookupError("source_unavailable")
-                    data = json.loads(payload)
-            track = self.relay_track(data, video_id)
-            LOG.info("YouTube audio resolved through external relay")
-            return track
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
-            LOG.warning("YouTube audio relay request failed; no media URLs logged")
-            raise MusicLookupError("source_unavailable") from None
-
     async def lookup(self, query):
+        """Resolve a single canonical source. Never pass a login or a signed URL to a relay."""
         target = self.lookup_target(query)
         if target.startswith("ytsearch1:"):
             target = (await self.search(query))[0]["url"]
-        video_id = self.youtube_video_id(target)
-        if video_id and time.monotonic() < self.youtube_blocked_until:
+        if not self.youtube_video_id(target):
+            async with self.sources.sc_lock:
+                return await self._extract(target, "soundcloud")
+        state = self.sources
+        cached = state.media.get(target)
+        if cached:
+            state.hits += 1
+            return dict(cached)
+        async with state.youtube_lock:
+            # Re-check after waiting for another room's lookup.
+            cached = state.media.get(target)
+            if cached:
+                state.hits += 1
+                return dict(cached)
+            failed = state.failed.get(target)
+            if failed:
+                raise MusicLookupError(failed)
+            state.audio.check()
+            state.attempts += 1
             try:
-                return await self.lookup_relay(video_id)
-            except MusicLookupError:
-                raise MusicLookupError("youtube_blocked") from None
+                track = await self._extract(target, "youtube")
+            except MusicLookupError as error:
+                state.last_failure = error.reason
+                if error.reason in {"youtube_blocked", "rate_limited"}:
+                    raise state.audio.fail(error.reason) from None
+                state.failed.put(target, error.reason, 30)
+                raise
+            state.audio.reset()
+            state.resolved += 1
+            state.media.put(target, dict(track), media_ttl(track["url"], track["duration"]))
+            return track
+
+    async def _extract(self, target, provider):
         try:
-            data = json.loads(await capture(sys.executable, "-m", "yt_dlp", "--no-warnings",
+            raw = await capture(sys.executable, "-m", "yt_dlp", "--no-warnings",
                 "--no-playlist", "--skip-download", "--dump-single-json", "--js-runtimes", "node",
-                "--socket-timeout", "15", "--retries", "1", "-f", "bestaudio/best", "--", target))
-        except MusicLookupError as error:
-            if video_id and error.reason == "youtube_blocked":
-                self.youtube_blocked_until = time.monotonic() + 1800
-            if video_id:
-                try:
-                    return await self.lookup_relay(video_id)
-                except MusicLookupError:
-                    pass  # Keep the existing SoundCloud-choice fallback when the relay fails.
-            raise
-        if "entries" in data:
-            data = next((item for item in data["entries"] if item), {})
-        if not data.get("url") or not data.get("duration") or data.get("is_live"):
-            raise ValueError("No playable song found. Live streams are not supported.")
-        if data["duration"] > 900:
-            raise ValueError("Please choose a track under 15 minutes.")
-        # The extractor supplies media URLs. FFmpeg may only open HTTPS/TLS sources.
-        if not data["url"].startswith("https://"):
-            raise ValueError("This result has no supported secure audio source.")
-        return {"title": str(data.get("title", "Unknown track"))[:140],
-                "url": data["url"], "duration": data["duration"],
+                "--socket-timeout", "10", "--retries", "0", "--extractor-retries", "0",
+                "-f", "bestaudio/best", "--", target, timeout=18)
+            data = json.loads(raw)
+        except (ValueError, asyncio.TimeoutError):
+            raise MusicLookupError("lookup_failed") from None
+        if not isinstance(data, dict) or data.get("is_live") or "entries" in data:
+            raise MusicLookupError("source_unavailable")
+        duration = data.get("duration")
+        if not isinstance(duration, (int, float)) or not 0 < duration <= 900:
+            raise MusicLookupError("source_unavailable")
+        url = data.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise MusicLookupError("source_unavailable")
+        if provider == "youtube" and data.get("id") and data["id"] != self.youtube_video_id(target):
+            raise MusicLookupError("source_unavailable")
+        ttl = media_ttl(url, duration)
+        title = " ".join(str(data.get("title") or "Unknown track").split())[:140]
+        return {"title": ("[SC] " if provider == "soundcloud" else "") + title,
+                "url": url, "duration": duration, "provider": provider,
                 "http_headers": self.media_headers(data.get("http_headers")),
-                "source": query if query.startswith("soundcloud-track:") else data.get("webpage_url") or target}
+                "source": target if provider == "youtube" else self._sc_source(target),
+                "refresh_at": time.monotonic() + ttl}
+
+    @staticmethod
+    def _sc_source(target):
+        if target.startswith("https://api.soundcloud.com/tracks/"):
+            return "soundcloud-track:" + target.rsplit("/", 1)[-1]
+        return target
+
+    async def resolve(self, source, allow_alternate=True):
+        try:
+            return await self.lookup(source)
+        except MusicLookupError as error:
+            original = self.sources.choices.get(source)
+            if not (allow_alternate and original and error.reason == "source_unavailable"):
+                raise
+            # A different upload is only useful for a missing track, never a service challenge.
+            query = clean_title(original["title"])
+            if not query:
+                raise
+            try:
+                options = await self.search(query)
+            except ValueError:
+                raise error from None
+            matches = [item for item in options if same_recording(original, item)]
+            if not matches:
+                raise
+            return await self.lookup(matches[0]["url"])
+
+    async def request_track(self, query):
+        target = self.lookup_target(query)
+        video_id = self.youtube_video_id(target)
+        if not video_id:
+            if target.startswith("ytsearch1:"):
+                raise MusicLookupError("invalid_source")
+            self.require_sc()
+            return await asyncio.wait_for(self.lookup(query), self.LOOKUP_TIMEOUT)
+        # Keep stable IDs in a long queue. Only the next song needs a live URL.
+        choice = self.sources.choices.get(target) or {}
+        pending = {"title": choice.get("title") or "YouTube " + video_id,
+                   "source": target, "provider": "youtube"}
+        if not self.idle or not self.queue.empty():
+            if self.sources.audio.remaining and not self.sources.media.get(target):
+                self.sources.audio.check()
+            pending["deferred"] = True
+            return pending
+        try:
+            return await asyncio.wait_for(self.resolve(target), self.LOOKUP_TIMEOUT)
+        except MusicLookupError as error:
+            if error.reason != "youtube_blocked" or not 0 < error.retry_after <= 45:
+                raise
+            pending["wait_seconds"] = error.retry_after
+            return pending
+
+    @staticmethod
+    def needs_refresh(track):
+        return bool(track.get("source")) and (not track.get("url") or
+                time.monotonic() >= track.get("refresh_at", float("inf")))
+
+    async def prepare(self, track):
+        if self.needs_refresh(track):
+            fresh = await asyncio.wait_for(self.resolve(track["source"]), self.LOOKUP_TIMEOUT)
+            track.update(fresh)
+
+    def preload_next(self):
+        if self.queue.empty() or self.preload is not None:
+            return
+        track = self.queue._queue[0]
+        if self.needs_refresh(track) and not self.sources.audio.remaining:
+            self.preload_track = track
+            self.preload = asyncio.create_task(self.prepare(track))
+
+    async def stop_preload(self):
+        task, self.preload = self.preload, None
+        self.preload_track = None
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def start_source(self, track):
+        if track.get("provider") == "soundcloud":
+            self.require_sc(playback=True)
+        elif (track.get("deferred") and self.sources.audio.remaining > 45
+              and not self.sources.media.get(track["source"])):
+            # An earlier track hit a longer cooldown. Retain the queue instead of
+            # draining it with identical errors. Either skip or stop cancels this wait.
+            await self.tell(f"YouTube paused. Keeping the queue for {self.sources.audio.remaining}s. Use !skip to skip this track.")
+            await asyncio.sleep(self.sources.audio.remaining)
+        for attempt in range(2):
+            try:
+                if track is self.preload_track:
+                    # Reuse an in-flight lookup when a song ends or is skipped mid-preload.
+                    task = self.preload
+                    self.preload = self.preload_track = None
+                    await task
+                else:
+                    await self.prepare(track)
+                return
+            except MusicLookupError as error:
+                # A single bounded wait, cancellable via skip/stop, never a polling loop.
+                if attempt or error.reason != "youtube_blocked" or not 0 < error.retry_after <= 45:
+                    raise
+                if not track.get("wait_seconds"):
+                    await self.tell(f"YouTube requested verification. Retrying once in {error.retry_after}s.")
+                await asyncio.sleep(self.sources.audio.remaining)
+
+    def music_status(self):
+        state = self.sources
+        total = state.attempts
+        ok = f"{state.resolved}/{total}" if total else "no attempts"
+        delay = state.audio.remaining
+        health = f"retry in {delay}s" if delay else "ready for requests"
+        frames = self.last_frame_at is not None and time.monotonic() - self.last_frame_at < 5
+        return (f"Radio {'online' if frames else 'waiting'} | {len(self.listeners)} listeners | "
+                f"{self.queue.qsize()} queued | encoder restarts {max(0, self.encoder_starts - 1)} | "
+                f"Room starts {self.track_starts} (SC {self.sc_starts}) | "
+                f"YouTube host: {health}, resolved {ok}, cache hits {state.hits} | "
+                f"Last error: {self.last_error or state.last_failure or 'none'}")
 
     def interrupt(self):
         self.skip.set()
@@ -502,43 +629,74 @@ class Radio:
                     proc.kill()
                 await asyncio.wait_for(proc.communicate(), 3)
 
+    async def tell(self, text):
+        if self.announce:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.announce(text), 10)
+
+    def started(self, track):
+        self.preparing = None
+        self.current = track
+        self.track_starts += 1
+        if track.get("provider") == "soundcloud":
+            self.sc_starts += 1
+            self.youtube_streak = 0
+        elif track.get("provider") == "youtube":
+            self.youtube_streak = min(9, self.youtube_streak + 1)
+        if self.announce:
+            self.notice = asyncio.create_task(self.tell("Now playing: " + track["title"]))
+
     async def produce_pcm(self, announce):
-        """Decode each song; the encoder continues receiving silence during gaps."""
-        while True:
-            self.idle = True
-            self.current = None
-            track = await self.queue.get()
-            self.current = track
-            self.idle = False
-            self.skip.clear()
-            stop_task = None
-            try:
-                self.track_starts += 1
+        """Keep silence flowing during preparation. Count only real decoder output."""
+        self.announce = announce
+        try:
+            while True:
+                track = await self.queue.get()
+                self.preparing = track
+                self.idle = False
+                self.skip.clear()
+                self.last_error = None
                 stop_task = asyncio.create_task(self.skip.wait())
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(announce("Now playing: " + track["title"]), 10)
-                await self.decode_track(track, stop_task)
-                # Decoding runs ahead of playback. Keep the song active until
-                # its final queued samples reach the continuous encoder.
-                await self.pcm.join()
-            except Exception as error:
-                self.last_error = "Song failed; the next queued song will be tried automatically."
-                LOG.warning("Audio track failed: type=%s; continuing queue", type(error).__name__)
-            else:
-                if self.last_error:
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(announce("This song source failed after retries. Try another result; the radio is still running."), 10)
-            finally:
-                if stop_task:
-                    stop_task.cancel()
-                    await asyncio.gather(stop_task, return_exceptions=True)
+                prepare = asyncio.create_task(self.start_source(track))
                 try:
-                    await self.stop_process(self.proc)
+                    await asyncio.wait({prepare, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+                    if self.skip.is_set():
+                        continue
+                    prepare.result()
+                    await self.decode_track(track, stop_task)
+                    await self.pcm.join()
+                    if self.last_error and not self.skip.is_set():
+                        if self.last_error in {"youtube_blocked", "rate_limited"}:
+                            await self.tell(str(MusicLookupError(self.last_error, self.sources.audio.remaining)))
+                        else:
+                            await self.tell("Audio unavailable. The radio is still connected.")
+                except MusicLookupError as error:
+                    self.last_error = error.reason
+                    LOG.warning("Audio preparation failed: reason=%s", error.reason)
+                    await self.tell(f"Could not start {track['title'][:72]}. {error}")
+                except Exception as error:
+                    self.last_error = "Song failed; the next queued song will be tried automatically."
+                    LOG.warning("Audio track failed: type=%s; continuing queue", type(error).__name__)
+                    await self.tell(self.last_error)
                 finally:
-                    self.proc = None
-                    self.current = None
-                    self.idle = True
-                    self.queue.task_done()
+                    tasks = [prepare, stop_task]
+                    if self.notice:
+                        tasks.append(self.notice)
+                        self.notice = None
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    if self.queue.empty() or self.preload_track is not self.queue._queue[0]:
+                        await self.stop_preload()
+                    try:
+                        await self.stop_process(self.proc)
+                    finally:
+                        self.proc = self.current = self.preparing = None
+                        self.idle = True
+                        self.queue.task_done()
+        finally:
+            self.announce = None
+            await self.stop_preload()
 
     async def decode_track(self, track, stop_task):
         """Resume truncated sources at the number of PCM samples already queued."""
@@ -558,7 +716,7 @@ class Radio:
                     error_task = asyncio.create_task(self.collect_decoder_errors(self.proc.stderr, error_tail))
                 while not self.skip.is_set():
                     read_task = asyncio.create_task(self.proc.stdout.readexactly(17640))
-                    done, _ = await asyncio.wait({read_task, stop_task}, timeout=45,
+                    done, _ = await asyncio.wait({read_task, stop_task}, timeout=20 if decoded_bytes else 12,
                                                  return_when=asyncio.FIRST_COMPLETED)
                     if self.skip.is_set():
                         return
@@ -570,8 +728,14 @@ class Radio:
                     except asyncio.IncompleteReadError as error:
                         chunk, ended = error.partial, True
                     if chunk:
+                        if not decoded_bytes:
+                            if track.get("provider") == "soundcloud":
+                                self.require_sc(playback=True)
+                            self.started(track)
                         await self.pcm.put(chunk.ljust(17640, b"\0"))
                         decoded_bytes += len(chunk)
+                        if track.get("duration", 900) - decoded_bytes / 176400 <= 20:
+                            self.preload_next()
                     if ended:
                         await asyncio.wait_for(self.proc.wait(), self.IO_TIMEOUT)
                         break
@@ -601,19 +765,27 @@ class Radio:
             duration = min(float(track.get("duration", 900)), 900)
             # Extractor durations can round down by a second. Clean EOF near the
             # expected end is normal; clean EOF far before it is truncation too.
-            if (position > 0 and returncode == 0 and position >= duration - 1) or position >= duration or (returncode == 0 and "duration" not in track):
+            if position >= duration or (position > 0 and returncode == 0 and
+                                        ("duration" not in track or position >= duration - 1)):
                 return
             LOG.warning("Audio decoder ended early: reason=%s exit=%s decoded=%.1fs",
                         self.decoder_error_reason(error_tail), returncode, position)
-            if attempt == 3:
-                self.last_error = "Song source ended early after three resume attempts."
+            self.sources.forget(track)
+            reason = self.decoder_error_reason(error_tail)
+            if track.get("provider") == "youtube" and reason == "http_429":
+                if not self.sources.audio.remaining:
+                    self.sources.audio.fail("rate_limited")
+                self.last_error = "YouTube rate limited playback."
+                return
+            if attempt == 3 or (not decoded_bytes and attempt and track.get("provider")):
+                self.last_error = "Song source ended early after bounded retries."
                 LOG.warning("Audio source incomplete: decoded=%.1fs expected=%.1fs", position, duration)
                 return
             self.source_retries += 1
             LOG.warning("Resuming interrupted audio source at %.1fs (attempt %s)", position, attempt + 1)
             # Fresh URLs also recover tracks whose signed link expired in queue.
             if track.get("source"):
-                refresh = asyncio.create_task(self.lookup(track["source"]))
+                refresh = asyncio.create_task(self.resolve(track["source"], allow_alternate=not decoded_bytes))
                 try:
                     done, _ = await asyncio.wait({refresh, stop_task}, timeout=self.LOOKUP_TIMEOUT,
                                                  return_when=asyncio.FIRST_COMPLETED)
@@ -622,8 +794,12 @@ class Radio:
                     if refresh not in done:
                         raise asyncio.TimeoutError
                     fresh = refresh.result()
-                    track = dict(track, url=fresh["url"],
-                                 http_headers=self.media_headers(fresh.get("http_headers")))
+                    track.update(fresh)
+                    track["http_headers"] = self.media_headers(fresh.get("http_headers"))
+                except MusicLookupError as error:
+                    if error.reason in {"youtube_blocked", "rate_limited", "restricted"} or not decoded_bytes:
+                        self.last_error = error.reason
+                        return
                 except (RuntimeError, ValueError, OSError, asyncio.TimeoutError):
                     pass  # The original URL may still recover on the next attempt.
                 finally:
@@ -1252,7 +1428,7 @@ class Bot:
         if self.radio.queue.full():
             await self.say("The music queue is full. Please try later.")
             return False
-        track = await asyncio.wait_for(self.radio.lookup(url), self.radio.LOOKUP_TIMEOUT)
+        track = await self.radio.request_track(url)
         if not actor_present(self, uid) or not self.allowed_in_room(uid):
             return False
         if self.radio.queue.full():
@@ -1262,7 +1438,10 @@ class Bot:
         self.radio.queue.put_nowait(track)
         if self.radio.idle:
             self.radio.interrupt()
-        await self.say("Queued: " + track["title"])
+        if track.get("wait_seconds"):
+            await self.say(f"YouTube requested verification. Queued for one retry in {track['wait_seconds']}s. Use !skip to cancel.")
+        else:
+            await self.say("Queued: " + track["title"])
         if not self.radio.listeners:
             await self.say("No radio listeners connected. Use !radio for the stream setup.")
         return True
@@ -1281,15 +1460,8 @@ class Bot:
             await self.say(f"Pick a number from 1 to {len(choices)} for your song search.")
             return
         choice = choices[number - 1]
-        try:
-            if await self.queue_song(uid, choice["url"]):
-                self.song_choices.pop(uid, None)
-        except MusicLookupError as error:
-            if error.reason != "youtube_blocked":
-                raise
-            await self.say("YouTube blocks audio from this server. Here are SoundCloud alternatives; pick a new number.")
-            alternatives = await self.radio.search_soundcloud(choice.get("search_query", choice["title"]))
-            await self.offer_song_choices(uid, "SoundCloud alternatives", alternatives)
+        if await self.queue_song(uid, choice["url"]):
+            self.song_choices.pop(uid, None)
 
     async def play_request(self, uid, query):
         self.song_choices.pop(uid, None)
@@ -1303,10 +1475,17 @@ class Bot:
         if not target.startswith("ytsearch1:"):
             await self.queue_song(uid, query)
             return
-        choices = await self.radio.search(query)
+        sc = query.lower().startswith("sc ")
+        if sc:
+            choices = await asyncio.wait_for(self.radio.search_soundcloud(query[3:].strip()), 22)
+        else:
+            try:
+                choices = await self.radio.search(query)
+            except ValueError:
+                raise MusicLookupError("no_results") from None
         if not actor_present(self, uid) or not self.allowed_in_room(uid):
             return
-        if len(choices) == 1:
+        if not sc and len(choices) == 1:
             await self.queue_song(uid, choices[0]["url"])
             return
         await self.offer_song_choices(uid, query, choices)
@@ -1354,7 +1533,7 @@ class Bot:
                     # normal five-second command cooldown does not apply.
                     await asyncio.wait_for(self.pick_song(uid, text), 100)
                     continue
-                if cmd not in {"!play", "!queue", "!np", "!skip", "!stop", "!help", "!radio", "!move", "!boot"} | MANAGEMENT_COMMANDS | ROOM_COMMANDS:
+                if cmd not in {"!musicstatus", "!play", "!queue", "!np", "!skip", "!stop", "!help", "!radio", "!move", "!boot"} | MANAGEMENT_COMMANDS | ROOM_COMMANDS:
                     if remote:
                         if self.social.interested(text, uid) and not self.social.inbox.full():
                             self.social.inbox.put_nowait((uid, text))
@@ -1386,6 +1565,9 @@ class Bot:
                         (base + path if base else "your HTTPS host domain + " + path) +
                         "\nHost/mod: load this link in this room's IMVU Radio and press Play. " +
                         "Music and queue are separate for each room. Listeners: " + str(len(self.radio.listeners)))
+                elif cmd == "!musicstatus":
+                    if verified and is_owner(uid):
+                        await self.say(self.radio.music_status())
                 elif cmd == "!play":
                     await asyncio.wait_for(self.play_request(uid, query.strip()), 100)
                 elif cmd == "!move":
@@ -1396,7 +1578,7 @@ class Bot:
                         if reply:
                             await self.say(reply)
                 elif cmd in {"!skip", "!stop"}:
-                    requester_id = (self.radio.current or {}).get("requester_id")
+                    requester_id = (self.radio.current or self.radio.preparing or {}).get("requester_id")
                     skipping_own_track = cmd == "!skip" and requester_id == str(uid)
                     if not verified or not (skipping_own_track or self.permissions.is_mod(uid)):
                         await self.say("Only verified Mods and owners can use !stop. You can use !skip on your own playing song.")
@@ -1417,7 +1599,8 @@ class Bot:
                     self.radio.interrupt()
                     await self.say("Music stopped." if cmd == "!stop" else "Skipping track.")
                 elif cmd == "!np":
-                    await self.say("Now playing: " + self.radio.current["title"] if self.radio.current else "No song is playing.")
+                    await self.say("Now playing: " + self.radio.current["title"] if self.radio.current else
+                                   "Preparing: " + self.radio.preparing["title"] if self.radio.preparing else "No song is playing.")
                 elif cmd == "!queue":
                     # Queue inspection happens on the same asyncio thread.
                     titles = [t["title"] for t in list(self.radio.queue._queue)[:5]]
@@ -1431,7 +1614,7 @@ class Bot:
                     if self.permissions.authorization_error(uid, verified, "!addadmin", self.room) is None:
                         await self.say("Admin management: !addadmin Username [ROOM_ID] | !removeadmin Username [ROOM_ID] | !admins [ROOM_ID]. Omit ROOM_ID for this room. !mods lists global Mods.")
                     if self.permissions.authorization_error(uid, verified, "!addmod", self.room) is None:
-                        await self.say("Owner: !addmod Username | !removemod Username | !mods. !ownerblock Username | !ownerunblock Username | !ownerblocked | !owneronly on/off. !language ar-eg | en | ru | auto (this room only).")
+                        await self.say("Owner: !musicstatus | !addmod Username | !removemod Username | !mods. !ownerblock Username | !ownerunblock Username | !ownerblocked | !owneronly on/off. !language ar-eg | en | ru | auto (this room only).")
             except MusicLookupError as error:
                 LOG.warning("Music command failed: reason=%s", error.reason)
                 with contextlib.suppress(Exception):
@@ -1546,7 +1729,7 @@ async def main():
     if not os.getenv("DATABASE_URL", "").strip():
         LOG.info("File state enabled; keep permissions and login paths on persistent storage (/app/data/ramsei).")
     LOG.info("Radio endpoint /stream.mp3; diagnostic status /health")
-    LOG.info("Recovery build v12: bounded music lookup, encoder I/O and supervised room workers")
+    LOG.info("Music build v2: shared cooldown, verified starts, opt-in SoundCloud")
     terminal = None
     control = None
     private_invites = None
