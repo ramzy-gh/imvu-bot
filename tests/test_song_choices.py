@@ -95,6 +95,13 @@ class SongChoices(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("1", self.bot.song_choices)
         self.radio.search.return_value = self.choices[:1]
         await self.bot.play_request("2", "specific song")
+        # A waiting track keeps its ID. Resolve it near playback, not at selection.
+        self.radio.lookup.assert_awaited_once_with(self.choices[4]["url"])
+        self.assertEqual(self.radio.queue.qsize(), 2)
+        pending = self.radio.queue._queue[-1]
+        self.assertNotIn("url", pending)
+        self.assertEqual(pending["source"], self.choices[0]["url"])
+        await self.radio.prepare(pending)
         self.radio.lookup.assert_awaited_with(self.choices[0]["url"])
 
     async def test_full_queue_keeps_choice_and_block_during_lookup_prevents_queue(self):

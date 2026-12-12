@@ -57,12 +57,8 @@ class MusicHeaders(unittest.IsolatedAsyncioTestCase):
             stop.cancel()
             await asyncio.gather(decode, stop, return_exceptions=True)
 
-    async def test_relay_decoder_sends_browser_user_agent_before_input(self):
-        track = Radio.relay_track({
-            "videoId": "abcdefghijk", "lengthSeconds": 120, "title": "Song",
-            "adaptiveFormats": [{"itag": 140, "type": "audio/mp4",
-                                 "url": "https://yt.chocolatemoo53.com/videoplayback?token=private"}],
-        }, "abcdefghijk")
+    async def test_decoder_uses_safe_default_before_input(self):
+        track = {"url": "https://audio.example/audio", "title": "Song", "duration": 120}
         args = Radio().decoder_args(track)
         self.assertEqual(args[args.index("-user_agent") + 1], "Mozilla/5.0")
         self.assertLess(args.index("-user_agent"), args.index("-i"))

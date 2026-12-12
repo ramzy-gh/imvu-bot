@@ -1,123 +1,313 @@
-"""Music regressions using only stdlib, without live IMVU credentials."""
-import ast
+"""Provider, admission, decoder and command regressions. No network or bot login."""
 import asyncio
-import contextlib
 import json
-import logging
-import os
-import re
-import sys
-import time
 import unittest
-from collections import OrderedDict, deque
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
-from urllib.parse import parse_qs, urlparse
 
-source = Path(__file__).resolve().parents[1] / 'music_bot_candidate.py'
-if not source.exists():
-    source = source.with_name('bot.py')
-tree = ast.parse(source.read_text(encoding='utf-8'))
-tree.body = [n for n in tree.body if isinstance(n, (ast.ClassDef, ast.AsyncFunctionDef))
-             and n.name in {'MusicLookupError', 'capture', 'Radio', 'Bot'}]
-ns = dict(globals(), LOG=logging.getLogger('music-test'))
-exec(compile(tree, str(source), 'exec'), ns)
-Radio, Bot, MusicLookupError = (ns[n] for n in ('Radio', 'Bot', 'MusicLookupError'))
+from bot import Radio, Bot, MusicLookupError, capture
+from music_sources import MusicSources, media_ttl
+from permissions import OWNER_ID
+
+YT = "https://www.youtube.com/watch?v=abcdefghijk"
+SC = "https://soundcloud.com/artist/song"
+AUDIO = {"title": "Artist - Song", "url": "https://audio.example/music", "duration": 120}
+ENTRY = {"title": "Artist - Song (Official Audio)", "id": "abcdefghijk", "duration": 120}
+SEARCH = json.dumps({"entries": [ENTRY]})
 
 
-class MusicFallback(unittest.IsolatedAsyncioTestCase):
-    async def test_hls_seeking_decodes_before_discarding_samples(self):
-        args = Radio().decoder_args({'url': 'https://source.invalid/audio', 'offset': 0.35})
-        self.assertLess(args.index('-i'), args.index('-ss'))
-        self.assertEqual(args[args.index('-ss') + 1], '0.35')
+class MusicTests(unittest.IsolatedAsyncioTestCase):
+    def make_bot(self, radio):
+        b = Bot(radio, permissions=SimpleNamespace(allowed=lambda uid, room: True))
+        b.members = {"1", OWNER_ID}
+        b.say = AsyncMock()
+        return b
 
-    async def test_extractor_error_is_classified_without_exposing_stderr(self):
-        proc = SimpleNamespace(returncode=1, communicate=AsyncMock(return_value=(b'',
-            b'Sign in to confirm you are not a bot https://secret.invalid/token')))
-        with patch('asyncio.create_subprocess_exec', AsyncMock(return_value=proc)):
-            with self.assertLogs('music-test', level='WARNING') as logs:
-                with self.assertRaises(MusicLookupError) as error:
-                    await ns['capture']('extractor')
-        self.assertEqual(error.exception.reason, 'youtube_blocked')
-        self.assertNotIn('secret.invalid', str(error.exception) + str(logs.output))
+    async def test_source_links_normalized_or_rejected(self):
+        for link in ["https://youtu.be/abcdefghijk?t=18", YT + "&list=x",
+                     "https://music.youtube.com/watch?v=abcdefghijk",
+                     "https://www.youtube.com/shorts/abcdefghijk"]:
+            self.assertEqual(Radio.lookup_target(link), YT)
+        for link in ["https://bad.invalid/song", "https://evil@youtube.com/watch?v=abcdefghijk",
+                     "https://soundcloud.com:8000/artist/song", "https://youtube.com/playlist?list=x",
+                     "https://youtube.com/redirect?q=url", "https://soundcloud.com.evil.invalid/a/b"]:
+            with self.assertRaises((ValueError, MusicLookupError)):
+                Radio.lookup_target(link)
 
-    async def test_block_uses_relay_and_keeps_youtube_search_results(self):
-        radio = Radio()
-        track = {'title': 'Original', 'source': 'https://www.youtube.com/watch?v=abcdefghijk'}
-        radio.lookup_relay = AsyncMock(return_value=track)
-        with patch.dict(ns, capture=AsyncMock(side_effect=MusicLookupError('youtube_blocked'))):
-            self.assertEqual(await radio.lookup(track['source']), track)
-        self.assertGreater(radio.youtube_blocked_until, time.monotonic())
-        with patch.dict(ns, capture=AsyncMock()) as _:
-            self.assertEqual(await radio.lookup(track['source']), track)
-            ns['capture'].assert_not_awaited()
-        with patch.dict(ns, capture=AsyncMock(return_value=json.dumps({'entries':[
-                {'id':'abcdefghijk','title':'YouTube original','duration':123}]}))):
-            self.assertEqual((await radio.search('Song'))[0]['title'], 'YouTube original')
-        radio.lookup_relay.assert_awaited_with('abcdefghijk')
+    async def test_extractor_classifies_without_exposing_urls(self):
+        for text, reason in (("Sign in to confirm you're not a bot", "youtube_blocked"),
+                             ("HTTP Error 429", "rate_limited"), ("Private video", "restricted"),
+                             ("Video unavailable", "source_unavailable")):
+            proc = SimpleNamespace(returncode=1, communicate=AsyncMock(
+                return_value=(b"", (text + " https://secret.invalid/key").encode())))
+            with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+                with self.assertLogs("ramsei", level="WARNING") as logs:
+                    with self.assertRaises(MusicLookupError) as err:
+                        await capture("extractor")
+                self.assertEqual(err.exception.reason, reason)
+                self.assertNotIn("secret.invalid", str(logs.output) + str(err.exception))
 
-    async def test_relay_failure_preserves_soundcloud_fallback_trigger(self):
-        radio = Radio()
-        radio.youtube_blocked_until = time.monotonic() + 60
-        radio.lookup_relay = AsyncMock(side_effect=MusicLookupError('source_unavailable'))
-        with self.assertRaises(MusicLookupError) as error:
-            await radio.lookup('https://youtu.be/abcdefghijk')
-        self.assertEqual(error.exception.reason, 'youtube_blocked')
-
-    async def test_relay_requires_matching_video_and_safe_relay_audio(self):
-        video_id = 'abcdefghijk'
-        data = {'videoId':video_id,'lengthSeconds':123,'title':'Original',
-                'adaptiveFormats':[{'itag':140,'type':'audio/mp4',
-                                    'url':'https://yt.chocolatemoo53.com/videoplayback?token=private'}]}
-        track = Radio.relay_track(data, video_id)
-        self.assertEqual(track['source'], 'https://www.youtube.com/watch?v=' + video_id)
-        self.assertEqual(track['provider'], 'youtube_relay')
-        for changes in ({'videoId':'wrong'}, {'lengthSeconds':901}, {'liveNow':True},
-                        {'adaptiveFormats':[{'type':'audio/mp4','url':'https://127.0.0.1/private'}]},
-                        {'adaptiveFormats':[{'type':'audio/mp4','url':'https://evil.invalid/audio'}]}):
+    async def test_shared_backoff_immediate_rejection_then_resets(self):
+        state = MusicSources()
+        r, second = Radio(state), Radio(state)
+        blocked = MusicLookupError("youtube_blocked")
+        with patch("bot.capture", AsyncMock(side_effect=[blocked, blocked, json.dumps(AUDIO)])) as run:
+            waiting = await r.request_track(YT)
+            self.assertEqual(waiting["wait_seconds"], 45)
+            self.assertNotIn("url", waiting)
             with self.assertRaises(MusicLookupError):
-                Radio.relay_track(dict(data, **changes), video_id)
+                await second.lookup(YT)
+            run.assert_awaited_once()
+            state.audio.until = 0
+            with self.assertRaises(MusicLookupError) as exc:
+                await second.lookup(YT)
+            self.assertEqual(exc.exception.retry_after, 90)
+            state.audio.until = 0
+            await r.lookup(YT)
+            self.assertEqual(state.audio.failures, 0)
+            self.assertEqual(state.attempts, 3)
+            self.assertEqual(state.resolved, 1)
+            self.assertNotIn("secret", r.music_status())
 
-    async def test_supported_youtube_links_resolve_same_video(self):
-        for link in ['https://youtu.be/abcdefghijk',
-                     'https://www.youtube.com/watch?v=abcdefghijk',
-                     'https://music.youtube.com/watch?v=abcdefghijk',
-                     'https://www.youtube.com/shorts/abcdefghijk']:
-            self.assertEqual(Radio.youtube_video_id(link), 'abcdefghijk')
-        self.assertIsNone(Radio.youtube_video_id('https://evil.invalid/watch?v=abcdefghijk'))
+    async def test_one_delayed_retry_when_recovered(self):
+        r = Radio()
+        async def recover(delay):
+            self.assertGreater(delay, 0)
+            r.sources.audio.until = 0
+        with patch("bot.capture", AsyncMock(side_effect=[MusicLookupError("youtube_blocked"),
+                                                        json.dumps(AUDIO)])) as run:
+            pending = await r.request_track(YT)
+            with patch("asyncio.sleep", side_effect=recover) as wait:
+                await r.start_source(pending)
+            wait.assert_awaited_once()
+            self.assertEqual(run.await_count, 2)
+            self.assertEqual(pending["url"], AUDIO["url"])
 
-    async def test_fallback_offers_choices_without_queuing_unselected_audio(self):
-        bot = Bot.__new__(Bot)
-        bot.room = "1-1"
-        bot.members = {'1'}
-        bot.permissions = SimpleNamespace(allowed=lambda uid, room: True)
-        bot.song_choices = OrderedDict({'1': (time.monotonic() + 120,
-            [{'title': 'Original song (Official video)', 'search_query': 'artist song', 'url': 'https://www.youtube.com/watch?v=abcdefghijk'}])})
-        bot.say = AsyncMock()
-        bot.queue_song = AsyncMock(side_effect=MusicLookupError('youtube_blocked'))
-        alternatives = [{'title': '[SC] Alternative', 'url': 'https://soundcloud.com/artist/song'}]
-        bot.radio = SimpleNamespace(search_soundcloud=AsyncMock(return_value=alternatives))
-        await bot.pick_song('1', '1')
-        self.assertEqual(bot.song_choices['1'][1], alternatives)
-        bot.radio.search_soundcloud.assert_awaited_once_with('artist song')
-        bot.queue_song.assert_awaited_once()
-        self.assertTrue(any('SoundCloud' in call.args[0] for call in bot.say.await_args_list))
+    async def test_skip_during_cooldown_does_not_count_or_announce(self):
+        r = Radio()
+        announce = AsyncMock()
+        with patch("bot.capture", AsyncMock(side_effect=MusicLookupError("youtube_blocked"))) as run:
+            r.queue.put_nowait(await r.request_track(YT))
+            worker = asyncio.create_task(r.produce_pcm(announce))
+            try:
+                async with asyncio.timeout(2):
+                    while not r.preparing:
+                        await asyncio.sleep(.01)
+                    self.assertIsNone(r.current)
+                    r.interrupt()
+                    await r.queue.join()
+                run.assert_awaited_once()
+                self.assertEqual(r.track_starts, 0)
+                announce.assert_not_awaited()
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
 
-    async def test_soundcloud_results_reject_nonpublic_source_urls(self):
-        entries = [{'title': 'Good', 'id': '123', 'webpage_url': 'https://soundcloud.com/artist/song', 'duration': 123},
-                   {'url': 'https://127.0.0.1/private'}, {'url': 'http://soundcloud.com/artist/song'},
-                   {'url': 'https://soundcloud.com/artist/long', 'duration': 1000}]
-        with patch.dict(ns, capture=AsyncMock(return_value=json.dumps({'entries': entries}))):
-            result = await Radio().search_soundcloud('test')
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result[0]['title'], '[SC] Good')
-        self.assertEqual(result[0]['url'], 'soundcloud-track:123')
-        self.assertEqual(Radio.lookup_target(result[0]['url']), 'https://api.soundcloud.com/tracks/123')
-        for query in ['https://evil.invalid/song', 'https://soundcloud.com.evil.invalid/song']:
-            with self.assertRaises(ValueError):
-                Radio.lookup_target(query)
+    async def test_concurrent_search_and_resolution_share_no_requesters(self):
+        shared = MusicSources()
+        a, b = Radio(shared), Radio(shared)
+        for term in ("أرسينك روميل", "Artist Song"):
+            with patch("bot.capture", AsyncMock(return_value=SEARCH)) as run:
+                x, y = await asyncio.gather(a.search(term), b.search(term.upper()))
+                x[0]["title"] = "mutated"
+                self.assertEqual(y[0]["title"], ENTRY["title"])
+                run.assert_awaited_once()
+        with patch("bot.capture", AsyncMock(return_value=json.dumps(AUDIO))) as run:
+            one, two = await asyncio.gather(a.request_track(YT), b.request_track("https://youtu.be/abcdefghijk"))
+            one["requester_id"] = "1"
+            self.assertNotIn("requester_id", two)
+            self.assertEqual(shared.hits, 1)
+            run.assert_awaited_once()
+            shared.forget(two)
+            await b.request_track(YT)
+            self.assertEqual(run.await_count, 2)
+        self.assertIsNot(a.queue, b.queue)
 
+    async def test_alternate_requires_exact_title_and_duration_and_no_challenge(self):
+        r = Radio()
+        results = [dict(ENTRY, id="abcdefghij1", title="Artist - Song Remix"),
+                   dict(ENTRY, id="abcdefghij2", duration=160),
+                   dict(ENTRY, id="abcdefghij3", title="Artist - Song", duration=122)]
+        with patch("bot.capture", AsyncMock(side_effect=[
+            SEARCH, MusicLookupError("source_unavailable"), json.dumps({"entries": results}),
+            json.dumps(AUDIO)])) as run:
+            await r.search("artist")
+            track = await r.request_track(YT)
+            self.assertEqual(track["source"], YT[:-1] + "3")
+            self.assertEqual(run.await_count, 4)
+        other = Radio()
+        with patch("bot.capture", AsyncMock(side_effect=[SEARCH, MusicLookupError("youtube_blocked")])) as run:
+            await other.search("artist")
+            await other.request_track(YT)
+            self.assertEqual(run.await_count, 2)
 
-if __name__ == '__main__':
-    unittest.main()
+    async def test_only_next_song_preloads_and_stale_links_refresh(self):
+        r = Radio()
+        r.idle = False
+        with patch("bot.capture", AsyncMock(return_value=json.dumps(AUDIO))) as run:
+            first = await r.request_track(YT)
+            second = await r.request_track(YT[:-1] + "2")
+            r.queue.put_nowait(first)
+            r.queue.put_nowait(second)
+            run.assert_not_awaited()
+            r.preload_next()
+            await r.preload
+            self.assertIn("url", first)
+            self.assertNotIn("url", second)
+            run.assert_awaited_once()
+            await r.stop_preload()
+            first["refresh_at"] = 0
+            r.sources.forget(first)
+            await r.prepare(first)
+            self.assertEqual(run.await_count, 2)
+        self.assertEqual(media_ttl("https://a.example/f?expire=1", 10), 0)
+
+    async def test_soundcloud_explicit_only_one_start_per_ten_even_direct(self):
+        r = Radio()
+        b = self.make_bot(r)
+        with patch("bot.capture", AsyncMock(return_value=json.dumps(AUDIO))) as run:
+            for n in range(9):
+                with self.assertRaises(MusicLookupError):
+                    await b.play_request("1", SC)
+                r.started({"provider": "youtube"})
+            run.assert_not_awaited()
+            await b.play_request("1", SC)
+            self.assertEqual(r.sc_starts, 0)
+            with self.assertRaises(MusicLookupError):
+                await r.request_track("soundcloud-track:123")
+            track = r.queue.get_nowait()
+            await r.start_source(track)
+            r.started(track)
+            self.assertEqual(r.sc_starts, 1)
+            self.assertEqual(r.track_starts, 10)
+            with self.assertRaises(MusicLookupError):
+                await r.start_source(track)
+            with self.assertRaises(MusicLookupError):
+                await r.search_soundcloud("artist")
+            r.sc_enabled = False
+            r.youtube_streak = 9
+            with self.assertRaises(MusicLookupError):
+                await r.request_track(SC)
+            run.assert_awaited_once()
+
+    async def test_block_never_sends_query_to_soundcloud(self):
+        r = Radio()
+        r.youtube_streak = 9
+        b = self.make_bot(r)
+        r.search_soundcloud = AsyncMock()
+        with patch("bot.capture", AsyncMock(side_effect=[SEARCH, MusicLookupError("youtube_blocked")])):
+            await b.play_request("1", "artist song")
+        r.search_soundcloud.assert_not_awaited()
+        self.assertEqual(r.queue.get_nowait()["provider"], "youtube")
+
+    async def test_opt_in_sc_needs_a_number_even_for_one_match(self):
+        r = Radio()
+        r.youtube_streak = 9
+        b = self.make_bot(r)
+        choices = [{"title": "Good", "id": "123", "webpage_url": SC, "duration": 123},
+                   {"id": "124", "webpage_url": "https://127.0.0.1/private"},
+                   {"id": "125", "webpage_url": SC, "duration": 1000}]
+        with patch("bot.capture", AsyncMock(return_value=json.dumps({"entries": choices}))):
+            await b.play_request("1", "sc artist")
+        self.assertTrue(r.queue.empty())
+        self.assertEqual(b.song_choices["1"][1], [{"title": "[SC] Good", "url": "soundcloud-track:123"}])
+
+    async def test_status_only_verified_owner(self):
+        for uid, verified, allowed in [("1", True, False), (OWNER_ID, False, False), (OWNER_ID, True, True)]:
+            b = self.make_bot(Radio())
+            worker = asyncio.create_task(b.command_worker())
+            try:
+                b.commands.put_nowait((uid, "!musicstatus", verified))
+                await asyncio.wait_for(b.commands.join(), 1)
+                self.assertEqual(bool(b.say.await_count), allowed)
+                if allowed:
+                    self.assertIn("Room starts", b.say.await_args.args[0])
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_no_now_playing_on_empty_403_and_no_false_cache_hit(self):
+        r = Radio()
+        announce = AsyncMock()
+        track = dict(AUDIO, provider="youtube", source=YT)
+        r.sources.media.put(YT, track, 120)
+        r.queue.put_nowait(track)
+        output = asyncio.StreamReader()
+        output.feed_eof()
+        stderr = asyncio.StreamReader()
+        stderr.feed_data(b"HTTP error 403 Forbidden")
+        stderr.feed_eof()
+        proc = SimpleNamespace(stdout=output, stderr=stderr, returncode=1, wait=AsyncMock(), communicate=AsyncMock())
+        with patch("bot.asyncio.create_subprocess_exec", AsyncMock(return_value=proc)), \
+             patch("bot.capture", AsyncMock(side_effect=MusicLookupError("rate_limited"))) as run:
+            worker = asyncio.create_task(r.produce_pcm(announce))
+            try:
+                await asyncio.wait_for(r.queue.join(), 2)
+                run.assert_awaited_once()
+                self.assertEqual(r.track_starts, 0)
+                self.assertTrue(r.sources.audio.remaining > 0)
+                self.assertFalse(any("Now playing" in c.args[0] for c in announce.await_args_list))
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_hls_seeking_decodes_before_discarding_samples(self):
+        args = Radio().decoder_args({"url": "https://source.invalid/audio", "offset": .35})
+        self.assertLess(args.index("-i"), args.index("-ss"))
+        self.assertEqual(args[args.index("-ss") + 1], "0.35")
+
+    async def test_preload_handoff_uses_same_lookup_and_clears_after_skip(self):
+        radio = Radio()
+        radio.idle = False
+        track = await radio.request_track(YT)
+        radio.queue.put_nowait(track)
+        pending = asyncio.Event()
+        async def late(url):
+            await pending.wait()
+            return dict(AUDIO, source=url, provider="youtube")
+        radio.lookup = AsyncMock(side_effect=late)
+        radio.preload_next()
+        handed_off = asyncio.create_task(radio.start_source(radio.queue.get_nowait()))
+        await asyncio.sleep(.02)
+        pending.set()
+        await asyncio.wait_for(handed_off, 1)
+        radio.lookup.assert_awaited_once_with(YT)
+        self.assertEqual(track["url"], AUDIO["url"])
+        self.assertIsNone(radio.preload)
+        self.assertIsNone(radio.preload_track)
+
+    async def test_multiple_queued_tracks_dont_disappear_during_rate_limit(self):
+        r = Radio()
+        r.idle = False
+        for url in (YT, YT[:-1] + "2"):
+            r.queue.put_nowait(await r.request_track(url))
+        r.sources.audio.fail("rate_limited")
+        announce = AsyncMock()
+        worker = asyncio.create_task(r.produce_pcm(announce))
+        try:
+            async with asyncio.timeout(2):
+                while not announce.await_count:
+                    await asyncio.sleep(.01)
+                self.assertEqual(r.queue.qsize(), 1)
+                self.assertIsNotNone(r.preparing)
+                self.assertEqual(r.track_starts, 0)
+                r.queue.get_nowait()
+                r.queue.task_done()
+                r.interrupt()
+                await r.queue.join()
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_live_check_cli_runs_in_isolation(self):
+        import music_check
+        from test_radio_continuity import ToneRadio, FFMPEG
+        import os
+        if not FFMPEG:
+            self.skipTest("FFmpeg unavailable")
+        r = ToneRadio()
+        r.request_track = AsyncMock(return_value={"frequency": 440, "duration": 3, "title": "probe"})
+        with patch.dict(os.environ, {"FFMPEG_BINARY": FFMPEG}), patch("music_check.Radio", return_value=r):
+            self.assertEqual(await asyncio.wait_for(music_check.check(YT), 4), 0)
+            self.assertFalse(r.listeners)
+            self.assertIsNone(r.proc)
