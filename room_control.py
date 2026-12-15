@@ -82,7 +82,8 @@ class RoomManager:
         self.permissions = Permissions(self.default_room)
         self.authentication = Authentication()
         self.rooms = {}
-        self.music_sources = MusicSources()
+        archive_dir = os.getenv("RAMSEI_MUSIC_ARCHIVE", "/app/data/ramsei/music-archive")
+        self.music_sources = MusicSources(archive_dir or None)
         self.room_access_check = None
         self.room_registered = None
         self.room_paused = None

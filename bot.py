@@ -348,6 +348,10 @@ class Radio:
         target = self.lookup_target(query)
         if target.startswith("ytsearch1:"):
             target = (await self.search(query))[0]["url"]
+        local = self.sources.archive.get(target) or self.sources.archive.get(query)
+        if local:
+            self.sources.archive.hits += 1
+            return local
         if not self.youtube_video_id(target):
             async with self.sources.sc_lock:
                 return await self._extract(target, "soundcloud")
@@ -407,11 +411,16 @@ class Radio:
             if data.get("availability") not in {None, "public", "unlisted"} or (data.get("age_limit") or 0) >= 18:
                 raise MusicLookupError("restricted")
         ttl = media_ttl(url, duration)
+        license_name = str(data.get("license") or "").casefold()
+        canonical = target if provider == "youtube" else self._sc_source(target)
+        approved = set(os.getenv("RAMSEI_ARCHIVE_APPROVED_SOURCES", "").split())
+        cache_allowed = (canonical in approved or license_name in {"creative commons attribution license (reuse allowed)", "creative commons attribution"}
+                         or license_name in {"cc-by", "cc-by-sa", "cc0", "public domain"})
         title = " ".join(str(data.get("title") or "Unknown track").split())[:140]
         return {"title": ("[SC] " if provider == "soundcloud" else "") + title,
                 "url": url, "duration": duration, "provider": provider,
                 "http_headers": self.media_headers(data.get("http_headers")),
-                "source": target if provider == "youtube" else self._sc_source(target),
+                "source": canonical, "cache_allowed": cache_allowed,
                 "refresh_at": time.monotonic() + ttl}
 
     @staticmethod
@@ -468,10 +477,16 @@ class Radio:
 
     @staticmethod
     def needs_refresh(track):
-        return bool(track.get("source")) and (not track.get("url") or
+        return bool(track.get("source") and not track.get("local_audio")) and (not track.get("url") or
                 time.monotonic() >= track.get("refresh_at", float("inf")))
 
     async def prepare(self, track):
+        cached = track.pop("local_audio", None)
+        local = self.sources.archive.get(track.get("source"))
+        if local:
+            if not cached:
+                self.sources.archive.hits += 1
+            track.update(local)
         if self.needs_refresh(track):
             fresh = await asyncio.wait_for(self.resolve(track["source"]), self.LOOKUP_TIMEOUT)
             track.update(fresh)
@@ -494,7 +509,7 @@ class Radio:
     def playable_index(self):
         for index, track in enumerate(self.queue._queue):
             if (track.get("replaced") or track.get("provider") != "youtube" or not self.needs_refresh(track)
-                    or self.sources.media.get(track.get("source"))):
+                    or self.sources.archive.get(track.get("source")) or self.sources.media.get(track.get("source"))):
                 return index
         return None
 
@@ -559,6 +574,7 @@ class Radio:
                 f"Room starts {self.track_starts} (SC {self.sc_starts}) | "
                 f"YouTube host: {health}, resolved {ok}, cache hits {state.hits} | "
                 f"Last YouTube lookup: {'cookies supplied' if state.youtube_session else 'no cookies supplied'} | "
+                f"Saved tracks {len(state.archive.tracks)}/300, local plays {state.archive.hits} | "
                 f"Last error: {self.last_error or state.last_failure or 'none'}")
 
     def interrupt(self):
@@ -623,6 +639,10 @@ class Radio:
         return result
 
     def decoder_args(self, track):
+        if track.get("local_audio"):
+            return [os.getenv("FFMPEG_BINARY", "ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-protocol_whitelist", "file", "-i", track["local_audio"],
+                    "-ss", str(track.get("offset", 0)), "-vn", "-ac", "2", "-ar", "44100", "-f", "s16le", "pipe:1"]
         headers = self.media_headers(track.get("http_headers"))
         args = [os.getenv("FFMPEG_BINARY", "ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-protocol_whitelist", "https,tls,tcp,crypto", "-rw_timeout", "15000000",
@@ -631,9 +651,15 @@ class Radio:
                 "-user_agent", headers.pop("User-Agent")]
         if headers:
             args.extend(["-headers", "".join(f"{name}: {value}\r\n" for name, value in headers.items())])
-        return args + ["-i", track["url"], "-ss", str(track.get("offset", 0)),
-                "-t", str(max(0.1, 900 - track.get("offset", 0))), "-vn", "-ac", "2", "-ar", "44100",
-                "-f", "s16le", "pipe:1"]
+        args.extend(["-i", track["url"], "-ss", str(track.get("offset", 0)),
+                     "-t", str(max(0.1, 900 - track.get("offset", 0))), "-vn", "-ac", "2", "-ar", "44100",
+                     "-f", "s16le", "pipe:1"])
+        if track.get("archive_output"):
+            args.insert(1, "-y")
+            args.extend(["-t", "900", "-map", "0:a:0", "-vn", "-map_metadata", "-1",
+                         "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k",
+                         "-f", "mp3", track["archive_output"]])
+        return args
 
     @staticmethod
     async def collect_decoder_errors(reader, tail):
@@ -679,6 +705,8 @@ class Radio:
     def started(self, track):
         self.preparing = None
         self.current = track
+        if track.get("local_audio"):
+            self.sources.archive.played(track["source"])
         self.track_starts += 1
         if track.get("provider") == "soundcloud":
             self.sc_starts += 1
@@ -747,6 +775,16 @@ class Radio:
             await self.stop_preload()
 
     async def decode_track(self, track, stop_task):
+        original = dict(track)
+        temp = self.sources.archive.reserve(original)
+        complete = False
+        try:
+            complete = await self.decode_audio(track, stop_task, temp)
+        finally:
+            if temp is not None:
+                self.sources.archive.finish(original, temp, complete=complete)
+
+    async def decode_audio(self, track, stop_task, temp):
         """Resume truncated sources at the number of PCM samples already queued."""
         decoded_bytes = 0
         self.last_error = None
@@ -754,6 +792,8 @@ class Radio:
             if self.skip.is_set():
                 return
             source = dict(track, offset=decoded_bytes / 176400)
+            if attempt == 0 and temp is not None:
+                source["archive_output"] = str(temp)
             read_task = None
             error_task = None
             error_tail = bytearray()
@@ -778,7 +818,7 @@ class Radio:
                     if chunk:
                         if not decoded_bytes:
                             if track.get("provider") == "soundcloud":
-                                self.require_sc(playback=True)
+                                self.require_sc(playback=True, fallback=track.get("sc_fallback", False))
                             self.started(track)
                         await self.pcm.put(chunk.ljust(17640, b"\0"))
                         decoded_bytes += len(chunk)
@@ -815,7 +855,7 @@ class Radio:
             # expected end is normal; clean EOF far before it is truncation too.
             if position >= duration or (position > 0 and returncode == 0 and
                                         ("duration" not in track or position >= duration - 1)):
-                return
+                return attempt == 0 and returncode == 0
             LOG.warning("Audio decoder ended early: reason=%s exit=%s decoded=%.1fs",
                         self.decoder_error_reason(error_tail), returncode, position)
             self.sources.forget(track)
@@ -1565,6 +1605,13 @@ class Bot:
             await self.queue_song(uid, query)
             return
         sc = query.lower().startswith("sc ")
+        local_choices = self.radio.sources.archive.search(query[3:].strip() if sc else query)
+        if local_choices:
+            if len(local_choices) == 1:
+                await self.queue_song(uid, local_choices[0]["url"])
+            else:
+                await self.offer_song_choices(uid, query, local_choices)
+            return
         if sc or self.radio.sources.audio.remaining or self.radio.sources.search.remaining:
             term = query[3:].strip() if sc else query
             try:
@@ -1848,6 +1895,7 @@ async def main():
     terminal = None
     control = None
     private_invites = None
+    archive_task = None
     billing_task = None
     try:
         if portal and portal.billing_test:
@@ -1855,6 +1903,7 @@ async def main():
         elif portal:
             portal.prepare_owner_rooms()
         await manager.start()
+        archive_task = asyncio.create_task(manager.music_sources.archive.maintain())
         if portal:
             billing_task = asyncio.create_task(portal.watch_access())
         from private_invites import PrivateInvites
@@ -1877,6 +1926,9 @@ async def main():
         if terminal:
             terminal.cancel()
             await asyncio.gather(terminal, return_exceptions=True)
+        if archive_task:
+            archive_task.cancel()
+            await asyncio.gather(archive_task, return_exceptions=True)
         await manager.close()
         await runner.cleanup()
 
