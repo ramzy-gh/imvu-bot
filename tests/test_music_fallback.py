@@ -2,13 +2,14 @@
 import asyncio
 import json
 import tempfile
+import time
 from pathlib import Path
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from bot import Radio, Bot, MusicLookupError, capture
-from music_sources import MusicSources, media_ttl, youtube_cookie_args
+from music_sources import AudioArchive, MusicSources, media_ttl, youtube_cookie_args
 from permissions import OWNER_ID
 
 YT = "https://www.youtube.com/watch?v=abcdefghijk"
@@ -238,6 +239,60 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_saved_track_plays_during_cooldown_without_extractor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = AudioArchive(Path(directory) / "music")
+            track = dict(AUDIO, source=YT, provider="youtube", cache_allowed=True)
+            partial = archive.reserve(track)
+            self.assertIsNotNone(partial)
+            self.assertIsNone(archive.reserve(track))
+            partial.write_bytes(b"test audio" * 200)
+            archive.finish(track, partial, complete=True)
+            radio = Radio(MusicSources(archive.directory))
+            radio.sources.audio.fail("youtube_blocked")
+            bot = self.make_bot(radio)
+            with patch("bot.capture", AsyncMock()) as extractor:
+                await bot.play_request("1", "Artist Song")
+                queued = radio.queue.get_nowait()
+                self.assertTrue(await radio.start_source(queued))
+                extractor.assert_not_awaited()
+            self.assertIn("-protocol_whitelist", radio.decoder_args(queued))
+            self.assertIn("file", radio.decoder_args(queued))
+            self.assertEqual(len(radio.sources.archive.tracks), 1)
+
+    def test_archive_expires_ten_days_after_last_play_across_restarts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = AudioArchive(Path(directory) / "music")
+            track = dict(AUDIO, source=YT, provider="youtube", cache_allowed=True)
+            partial = archive.reserve(track)
+            partial.write_bytes(b"test audio" * 200)
+            archive.finish(track, partial, complete=True)
+            saved_at = archive.tracks[YT]["last_used"]
+            replayed_at = saved_at + 9 * 86400
+            with patch("music_sources.time.time", return_value=replayed_at):
+                archive.played(YT)
+            restarted = AudioArchive(archive.directory)
+            with patch("music_sources.time.time", return_value=replayed_at + 9 * 86400):
+                self.assertIsNotNone(restarted.get(YT))
+            with patch("music_sources.time.time", return_value=replayed_at + 10 * 86400 + 1):
+                restarted.prune()
+                self.assertIsNone(restarted.get(YT))
+            self.assertEqual(list(archive.directory.iterdir()), [])
+
+    def test_partial_unlicensed_and_over_limit_tracks_are_not_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = AudioArchive(Path(directory) / "music")
+            track = dict(AUDIO, source=YT, provider="youtube")
+            self.assertIsNone(archive.reserve(track))
+            track["cache_allowed"] = True
+            partial = archive.reserve(track)
+            partial.write_bytes(b"test audio" * 200)
+            archive.finish(track, partial, complete=False)
+            self.assertFalse(partial.exists())
+            self.assertIsNone(archive.get(YT))
+            archive.tracks = {f"source-{index}": dict(track, last_used=time.time()) for index in range(300)}
+            self.assertIsNone(archive.reserve(track))
 
     def test_cookie_validation_only_provides_private_youtube_copy(self):
         with tempfile.TemporaryDirectory() as directory:
