@@ -1,10 +1,66 @@
 """Shared, in-memory provider state. Never persist search terms or signed media URLs."""
 import asyncio
+import contextlib
+import logging
+import os
+import stat
+import tempfile
+import warnings
+from http.cookiejar import MozillaCookieJar
+from pathlib import Path
 import math
 import re
 import time
 from collections import OrderedDict
 from urllib.parse import parse_qs, urlparse
+
+
+LOG = logging.getLogger(__name__)
+
+@contextlib.contextmanager
+def youtube_cookie_args():
+    """Use a validated YouTube-only copy. yt-dlp can rewrite its cookie jar."""
+    path = Path(os.getenv("RAMSEI_YOUTUBE_COOKIES", "/app/data/ramsei/youtube.cookies.txt"))
+    try:
+        if path.is_symlink() or path.parent.stat().st_mode & 0o077:
+            raise ValueError
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 524288:
+                raise ValueError
+            data = source.read(524289)
+            if len(data) > 524288:
+                raise ValueError
+    except FileNotFoundError:
+        yield ()
+        return
+    except (OSError, ValueError):
+        LOG.warning("YouTube session file could not be used")
+        yield ()
+        return
+
+    with tempfile.TemporaryDirectory(prefix="ramsei-youtube-") as directory:
+        copy = Path(directory) / "session.txt"
+        copy.write_bytes(data)
+        copy.chmod(0o600)
+        jar = MozillaCookieJar(str(copy))
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                jar.load(ignore_discard=True, ignore_expires=True)
+            if not jar or any(c.domain.lstrip(".").lower() != "youtube.com"
+                              and not c.domain.lower().endswith(".youtube.com") for c in jar):
+                raise ValueError
+            if not any(c.value and not c.is_expired() for c in jar):
+                raise ValueError
+        except (OSError, ValueError):
+            LOG.warning("YouTube session file did not pass validation")
+            yield ()
+        else:
+            yield ("--cookies", str(copy))
 
 
 class MusicLookupError(RuntimeError):
@@ -100,6 +156,7 @@ class MusicSources:
         self.sc_lock = asyncio.Lock()
         self.attempts = self.resolved = self.hits = 0
         self.last_failure = None
+        self.youtube_session = False
 
     def forget(self, track):
         source = track.get("source")
