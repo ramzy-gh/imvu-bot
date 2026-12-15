@@ -1,12 +1,14 @@
 """Provider, admission, decoder and command regressions. No network or bot login."""
 import asyncio
 import json
+import tempfile
+from pathlib import Path
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from bot import Radio, Bot, MusicLookupError, capture
-from music_sources import MusicSources, media_ttl
+from music_sources import MusicSources, media_ttl, youtube_cookie_args
 from permissions import OWNER_ID
 
 YT = "https://www.youtube.com/watch?v=abcdefghijk"
@@ -71,15 +73,15 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_delayed_retry_when_recovered(self):
         r = Radio()
-        async def recover(delay):
-            self.assertGreater(delay, 0)
-            r.sources.audio.until = 0
         with patch("bot.capture", AsyncMock(side_effect=[MusicLookupError("youtube_blocked"),
                                                         json.dumps(AUDIO)])) as run:
             pending = await r.request_track(YT)
-            with patch("asyncio.sleep", side_effect=recover) as wait:
-                await r.start_source(pending)
-            wait.assert_awaited_once()
+            task = asyncio.create_task(r.start_source(pending))
+            await asyncio.sleep(.02)
+            self.assertFalse(task.done())
+            r.sources.audio.until = 0
+            r.queue_changed.set()
+            await asyncio.wait_for(task, 1)
             self.assertEqual(run.await_count, 2)
             self.assertEqual(pending["url"], AUDIO["url"])
 
@@ -98,7 +100,7 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
                     await r.queue.join()
                 run.assert_awaited_once()
                 self.assertEqual(r.track_starts, 0)
-                announce.assert_not_awaited()
+                self.assertFalse(any("Now playing" in call.args[0] for call in announce.await_args_list))
             finally:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
@@ -190,15 +192,74 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
                 await r.request_track(SC)
             run.assert_awaited_once()
 
-    async def test_block_never_sends_query_to_soundcloud(self):
+    async def test_exact_soundcloud_match_queues_during_youtube_outage(self):
         r = Radio()
-        r.youtube_streak = 9
         b = self.make_bot(r)
-        r.search_soundcloud = AsyncMock()
-        with patch("bot.capture", AsyncMock(side_effect=[SEARCH, MusicLookupError("youtube_blocked")])):
+        r.sources.audio.fail("youtube_blocked")
+        r.search_soundcloud = AsyncMock(return_value=[
+            {"title": "[SC] Artist - Song", "url": "soundcloud-track:123", "duration": 120},
+            {"title": "[SC] Artist - Song Remix", "url": "soundcloud-track:124", "duration": 120},
+        ])
+        with patch("bot.capture", AsyncMock(return_value=json.dumps(AUDIO))):
             await b.play_request("1", "artist song")
-        r.search_soundcloud.assert_not_awaited()
-        self.assertEqual(r.queue.get_nowait()["provider"], "youtube")
+        r.search_soundcloud.assert_awaited_once()
+        self.assertEqual(r.queue.get_nowait()["provider"], "soundcloud")
+        self.assertNotIn("1", b.song_choices)
+
+    async def test_soundcloud_mismatch_keeps_choices_and_does_not_queue(self):
+        r = Radio()
+        b = self.make_bot(r)
+        r.sources.audio.fail("youtube_blocked")
+        r.search_soundcloud = AsyncMock(return_value=[
+            {"title": "[SC] Artist - Song Remix", "url": "soundcloud-track:124", "duration": 120},
+        ])
+        await b.play_request("1", "artist song")
+        self.assertTrue(r.queue.empty())
+        self.assertIn("1", b.song_choices)
+
+    async def test_ready_track_can_pass_held_track(self):
+        r = Radio()
+        r.sources.audio.fail("youtube_blocked")
+        held = {"title": "Held", "source": YT, "provider": "youtube"}
+        ready = {"title": "Ready", "url": SC, "provider": "soundcloud", "sc_fallback": True}
+        r.decode_track = AsyncMock()
+        r.queue.put_nowait(held)
+        worker = asyncio.create_task(r.produce_pcm(AsyncMock()))
+        try:
+            async with asyncio.timeout(2):
+                while r.preparing is not held:
+                    await asyncio.sleep(.01)
+                r.queue.put_nowait(ready)
+                r.queue_changed.set()
+                while not r.decode_track.await_count:
+                    await asyncio.sleep(.01)
+                self.assertIs(r.decode_track.await_args.args[0], ready)
+                self.assertTrue(r.preparing is held or any(t is held for t in r.queue._queue))
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    def test_cookie_validation_only_provides_private_youtube_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "youtube.cookies.txt"
+            path.parent.chmod(0o700)
+            template = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2100000000\tdummy\tfake\n"
+            path.write_text(template, encoding="utf-8")
+            with patch.dict("os.environ", {"RAMSEI_YOUTUBE_COOKIES": str(path)}):
+                with patch("music_sources.Path.stat", autospec=True) as stat_mock:
+                    # Windows has synthetic mode bits. Exercise the Linux directory gate.
+                    real = __import__("os").stat
+                    stat_mock.side_effect = lambda p, **kw: (
+                        SimpleNamespace(st_mode=0o40700) if p == path.parent else real(p, **kw)
+                    )
+                    with youtube_cookie_args() as options:
+                        self.assertEqual(options[0], "--cookies")
+                        copy = Path(options[1])
+                        self.assertEqual(copy.read_text(encoding="utf-8"), template)
+                    self.assertFalse(copy.exists())
+                    path.write_text(template.replace(".youtube.com", ".example.com"), encoding="utf-8")
+                    with youtube_cookie_args() as options:
+                        self.assertEqual(options, ())
 
     async def test_opt_in_sc_needs_a_number_even_for_one_match(self):
         r = Radio()
@@ -210,7 +271,7 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         with patch("bot.capture", AsyncMock(return_value=json.dumps({"entries": choices}))):
             await b.play_request("1", "sc artist")
         self.assertTrue(r.queue.empty())
-        self.assertEqual(b.song_choices["1"][1], [{"title": "[SC] Good", "url": "soundcloud-track:123"}])
+        self.assertEqual(b.song_choices["1"][1], [{"title": "[SC] Good", "url": "soundcloud-track:123", "duration": 123}])
 
     async def test_status_only_verified_owner(self):
         for uid, verified, allowed in [("1", True, False), (OWNER_ID, False, False), (OWNER_ID, True, True)]:
