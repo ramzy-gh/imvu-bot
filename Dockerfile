@@ -6,7 +6,7 @@ ENV PATH="/opt/venv/bin:$PATH" PYTHONUNBUFFERED=1 PORT=3000
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY bot.py music_sources.py music_check.py personality.py permissions.py identity.py state_store.py ./
-COPY offline_chat.py offline_seed.txt trivia.py ./
+COPY movie_game.py room_social.py offline_chat.py offline_seed.txt trivia.py ./
 COPY wardrobe.py ./
 COPY movement.py ./
 COPY telegram_bridge.py ./

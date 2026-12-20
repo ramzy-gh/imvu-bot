@@ -17,6 +17,7 @@ from music_sources import (MusicLookupError, MusicSources, classify, clean_title
                            media_ttl, same_recording, youtube_cookie_args)
 from aiohttp import web
 from yarl import URL
+from room_social import Roster, restart_notice, check_memory
 from personality import ALIASES, Social
 from permissions import OwnerCommand, REMOTE_OWNER_ROOM, actor_present, OWNER_ID, is_owner, Permissions, MANAGEMENT_COMMANDS, ROOM_COMMANDS, normalize_management_message, canonical_management_command
 from identity import resolve_username, UserLookupError
@@ -1031,6 +1032,7 @@ class Bot:
         from room_language import RoomSpeech
         self.speech = RoomSpeech(self.room_language)
         self.social = Social(self.say, allowed=self.allowed_in_room, language_policy=self.room_language, chat_say=self.say_chat, room=self.room)
+        self.social.roster = Roster(self)
         self.social.quiet_policy = lambda: self.room_preferences()["quiet"]
 
     def allowed_in_room(self, uid):
@@ -1266,6 +1268,7 @@ class Bot:
                 try:
                     user = await self.api("GET", f"/user/user-{uid}")
                     info = user.get("denormalized", {}).get(API + f"/user/user-{uid}", {}).get("data", {})
+                    self.social.roster.remember(uid, info)
                     name = info.get("username")
                     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,40}", name):
                         continue
@@ -1384,7 +1387,7 @@ class Bot:
         await self.announce_appearance()
         if not self.announced:
             self.announced = True
-            await self.say("Ramsei is here! رامسي معاكم يا نجوم 😎💛 Try !help / !game")
+            await self.say(restart_notice())
 
     async def receive(self):
         async for message in self.ws:
@@ -1526,6 +1529,7 @@ class Bot:
             return False
         track["requester_id"] = str(uid)
         self.radio.queue.put_nowait(track)
+        await self.social.memory.record(uid, "song", track["title"])
         self.radio.queue_changed.set()
         if self.radio.idle:
             self.radio.interrupt()
@@ -1763,7 +1767,7 @@ class Bot:
                     titles = [t["title"] for t in list(self.radio.queue._queue)[:5]]
                     await self.say("Next: " + " | ".join(titles) if titles else "The queue is empty.")
                 else:
-                    await self.say("🎶 !play <song / اسم الأغنية> | !radio !queue !np | !move: come near you | 🎲 !game !guess !joke !dare !fortune !scores | Chat: Ramsei / رامسي 😎")
+                    await self.say("🎶 !play / !شغل / !играй <song> | !radio !queue !np | !move: come near you | 🎲 !movie !فيلم !кино !pick !memory !remember !forgetme !riddle !لغز !загадка !game !guess !joke !dare !fortune !scores | Chat: Ramsei / رامسي 😎")
                     await self.say("Music search: !play <song or artist>, then reply 1-10 to choose. A YouTube link queues directly. Use !skip when your song is playing. Room admins: !boot Username (staff are protected).")
                     if self.permissions.authorization_error(uid, verified, "!rooms", self.room) is None:
                         await self.say("Music controls for Mods and owners: !skip | !stop. Owner requests are protected.")
@@ -1891,6 +1895,8 @@ async def main():
     if not os.getenv("DATABASE_URL", "").strip():
         LOG.info("File state enabled; keep permissions and login paths on persistent storage (/app/data/ramsei).")
     LOG.info("Radio endpoint /stream.mp3; diagnostic status /health")
+    await asyncio.to_thread(check_memory)
+    LOG.info("RAMSEI social v13: emoji movies, room picks, multilingual riddles, fresh jokes")
     LOG.info("Music build: retained queue, YouTube session support, SoundCloud matching")
     terminal = None
     control = None
